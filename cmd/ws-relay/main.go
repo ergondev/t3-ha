@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -17,18 +18,26 @@ import (
 func main() {
 	var (
 		listenAddr      = flag.String("listen-addr", envOrDefault("WS_RELAY_LISTEN_ADDR", ":8080"), "Public proxy listen address")
-		adminAddr       = flag.String("admin-addr", envOrDefault("WS_RELAY_ADMIN_ADDR", ":8082"), "Admin and probe listen address")
+		probeAddr       = flag.String("probe-addr", envOrDefault("WS_RELAY_PROBE_ADDR", ":8081"), "Kubelet probe-only listen address (/healthz and /readyz)")
+		adminAddr       = flag.String("admin-addr", envOrDefault("WS_RELAY_ADMIN_ADDR", "127.0.0.1:8082"), "Admin listen address (/status and /switch); loopback by default")
+		adminToken      = flag.String("admin-token", envOrDefault("WS_RELAY_ADMIN_TOKEN", ""), "Bearer token required for admin endpoints (mandatory when admin-addr is non-loopback)")
 		blueURL         = flag.String("blue-url", envOrDefault("WS_RELAY_BLUE_URL", ""), "Blue upstream base URL")
 		greenURL        = flag.String("green-url", envOrDefault("WS_RELAY_GREEN_URL", ""), "Green upstream base URL")
 		initialActive   = flag.String("active", envOrDefault("WS_RELAY_ACTIVE", "blue"), "Initial active upstream (blue or green)")
 		readyPath       = flag.String("ready-path", envOrDefault("WS_RELAY_READY_PATH", "/readyz"), "Upstream readiness probe path")
 		probeTimeout    = flag.Duration("probe-timeout", 3*time.Second, "Upstream readiness probe timeout")
 		drainTimeout    = flag.Duration("drain-timeout", 15*time.Second, "Graceful drain timeout for old upstream sessions")
-		shutdownTimeout = flag.Duration("shutdown-timeout", 20*time.Second, "Graceful shutdown timeout on SIGTERM")
+		shutdownDelay   = flag.Duration("shutdown-delay", 2*time.Second, "Delay after marking /readyz 503 for endpoint propagation before closing listeners")
+		shutdownTimeout = flag.Duration("shutdown-timeout", 18*time.Second, "Total graceful shutdown budget after shutdown-delay (fits inside 30s pod grace)")
 	)
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	if !isLoopbackListenAddr(*adminAddr) && *adminToken == "" {
+		logger.Error("refusing to bind admin listener on non-loopback address without WS_RELAY_ADMIN_TOKEN", "admin_addr", *adminAddr)
+		os.Exit(1)
+	}
 
 	upstreams := make(map[string]string)
 	if *blueURL != "" {
@@ -42,6 +51,7 @@ func main() {
 		Upstreams:       upstreams,
 		InitialActive:   *initialActive,
 		ReadyPath:       *readyPath,
+		AdminToken:      *adminToken,
 		ProbeTimeout:    *probeTimeout,
 		DrainTimeout:    *drainTimeout,
 		ShutdownTimeout: *shutdownTimeout,
@@ -57,13 +67,18 @@ func main() {
 		Handler:           relay.ProxyHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	probeSrv := &http.Server{
+		Addr:              *probeAddr,
+		Handler:           relay.ProbeHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 	adminSrv := &http.Server{
 		Addr:              *adminAddr,
 		Handler:           relay.AdminHandler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 3)
 	go func() {
 		logger.Info("ws-relay proxy listening", "addr", *listenAddr, "active", *initialActive)
 		if err := proxySrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -71,7 +86,13 @@ func main() {
 		}
 	}()
 	go func() {
-		logger.Info("ws-relay admin listening", "addr", *adminAddr)
+		logger.Info("ws-relay probe listening", "addr", *probeAddr)
+		if err := probeSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+	go func() {
+		logger.Info("ws-relay admin listening", "addr", *adminAddr, "auth_enabled", *adminToken != "")
 		if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -88,14 +109,48 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Flip /readyz to 503 immediately, stop accepting new connections, and drain active sessions.
+	// Flip /readyz to 503 immediately, allow brief endpoint propagation delay,
+	// then stop accepting new connections and drain active sessions within one bounded budget.
 	relay.BeginDrain()
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), *shutdownTimeout)
+	if *shutdownDelay > 0 {
+		time.Sleep(*shutdownDelay)
+	}
+
+	deadline := time.Now().Add(*shutdownTimeout)
+	shutdownCtx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
-	_ = proxySrv.Shutdown(shutdownCtx)
-	relay.WaitDrain(*shutdownTimeout)
-	_ = adminSrv.Shutdown(shutdownCtx)
+
+	// Shut down the proxy listener in parallel with WaitDrain so both share the single budget.
+	proxyDone := make(chan struct{})
+	go func() {
+		defer close(proxyDone)
+		_ = proxySrv.Shutdown(shutdownCtx)
+	}()
+
+	rem := time.Until(deadline)
+	if rem < 0 {
+		rem = 0
+	}
+	relay.WaitDrain(rem)
+	<-proxyDone
+
+	ctrlCtx, ctrlCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer ctrlCancel()
+	_ = adminSrv.Shutdown(ctrlCtx)
+	_ = probeSrv.Shutdown(ctrlCtx)
 	logger.Info("ws-relay exited cleanly")
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func envOrDefault(key, fallback string) string {

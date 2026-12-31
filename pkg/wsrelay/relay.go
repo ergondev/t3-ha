@@ -3,6 +3,7 @@ package wsrelay
 import (
 	"bufio"
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -32,16 +33,68 @@ type Upstream struct {
 }
 
 type trackedConn struct {
+	mu     sync.Mutex
+	closed bool
+	cancel context.CancelFunc
 	client net.Conn
 	server net.Conn
-	once   sync.Once
+}
+
+func newTrackedConn(cancel context.CancelFunc) *trackedConn {
+	return &trackedConn{cancel: cancel}
+}
+
+func (tc *trackedConn) setServer(c net.Conn) bool {
+	tc.mu.Lock()
+	if tc.closed {
+		tc.mu.Unlock()
+		_ = c.Close()
+		return false
+	}
+	tc.server = c
+	tc.mu.Unlock()
+	return true
+}
+
+func (tc *trackedConn) setClient(c net.Conn) bool {
+	tc.mu.Lock()
+	if tc.closed {
+		tc.mu.Unlock()
+		_ = c.Close()
+		return false
+	}
+	tc.client = c
+	tc.mu.Unlock()
+	return true
+}
+
+func (tc *trackedConn) isClosed() bool {
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	return tc.closed
 }
 
 func (tc *trackedConn) close() {
-	tc.once.Do(func() {
-		_ = tc.client.Close()
-		_ = tc.server.Close()
-	})
+	tc.mu.Lock()
+	if tc.closed {
+		tc.mu.Unlock()
+		return
+	}
+	tc.closed = true
+	cancel := tc.cancel
+	client := tc.client
+	server := tc.server
+	tc.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if client != nil {
+		_ = client.Close()
+	}
+	if server != nil {
+		_ = server.Close()
+	}
 }
 
 func newUpstream(name string, rawURL string, readyPath string) (*Upstream, error) {
@@ -101,6 +154,7 @@ type Config struct {
 	Upstreams       map[string]string
 	InitialActive   string
 	ReadyPath       string
+	AdminToken      string
 	ProbeTimeout    time.Duration
 	DrainTimeout    time.Duration
 	ShutdownTimeout time.Duration
@@ -129,9 +183,16 @@ type Relay struct {
 	upstreams  map[string]*Upstream
 	httpClient *http.Client
 	active     atomic.Pointer[Upstream]
-	draining   atomic.Bool
-	wg         sync.WaitGroup
 	switchMu   sync.Mutex
+
+	stateMu       sync.Mutex
+	draining      bool
+	inflight      int64
+	drainedCh     chan struct{}
+	drainedClosed bool
+
+	drainCtx    context.Context
+	drainCancel context.CancelFunc
 }
 
 // New constructs a Relay from cfg.
@@ -149,7 +210,7 @@ func New(cfg Config) (*Relay, error) {
 		cfg.DrainTimeout = 15 * time.Second
 	}
 	if cfg.ShutdownTimeout <= 0 {
-		cfg.ShutdownTimeout = 20 * time.Second
+		cfg.ShutdownTimeout = 18 * time.Second
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -172,10 +233,14 @@ func New(cfg Config) (*Relay, error) {
 		return nil, fmt.Errorf("wsrelay: InitialActive %q not found in Upstreams", cfg.InitialActive)
 	}
 
+	drainCtx, drainCancel := context.WithCancel(context.Background())
 	r := &Relay{
-		cfg:        cfg,
-		upstreams:  ups,
-		httpClient: hc,
+		cfg:         cfg,
+		upstreams:   ups,
+		httpClient:  hc,
+		drainedCh:   make(chan struct{}),
+		drainCtx:    drainCtx,
+		drainCancel: drainCancel,
 	}
 	r.active.Store(initial)
 	return r, nil
@@ -189,9 +254,15 @@ func (r *Relay) Active() string {
 	return ""
 }
 
+func (r *Relay) isDraining() bool {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	return r.draining
+}
+
 // Ready reports whether the relay is accepting new traffic.
 func (r *Relay) Ready() bool {
-	return !r.draining.Load() && r.active.Load() != nil
+	return !r.isDraining() && r.active.Load() != nil
 }
 
 // Status returns a snapshot of the relay's active upstream and connection counts.
@@ -239,7 +310,7 @@ func (r *Relay) Switch(ctx context.Context, targetName string) error {
 	r.switchMu.Lock()
 	defer r.switchMu.Unlock()
 
-	if r.draining.Load() {
+	if r.isDraining() {
 		return errors.New("wsrelay: relay is shutting down")
 	}
 	next, ok := r.upstreams[targetName]
@@ -278,18 +349,39 @@ func (r *Relay) drainUpstream(up *Upstream, timeout time.Duration) {
 		"upstream", up.Name, "closed_ws", closed)
 }
 
+func (r *Relay) tryEnterRequest() (*Upstream, bool) {
+	r.stateMu.Lock()
+	defer r.stateMu.Unlock()
+	if r.draining {
+		return nil, false
+	}
+	up := r.active.Load()
+	if up == nil {
+		return nil, false
+	}
+	r.inflight++
+	return up, true
+}
+
+func (r *Relay) leaveRequest() {
+	r.stateMu.Lock()
+	r.inflight--
+	if r.draining && r.inflight == 0 && !r.drainedClosed {
+		r.drainedClosed = true
+		close(r.drainedCh)
+	}
+	r.stateMu.Unlock()
+}
+
 // ProxyHandler routes HTTP and WebSocket upgrade requests to the active upstream.
 func (r *Relay) ProxyHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if r.draining.Load() {
-			http.Error(w, "relay is draining", http.StatusServiceUnavailable)
+		up, ok := r.tryEnterRequest()
+		if !ok {
+			http.Error(w, "relay is draining or has no active upstream", http.StatusServiceUnavailable)
 			return
 		}
-		up := r.active.Load()
-		if up == nil {
-			http.Error(w, "no active upstream", http.StatusServiceUnavailable)
-			return
-		}
+		defer r.leaveRequest()
 
 		if isWebSocketUpgrade(req) {
 			r.handleWebSocket(w, req, up)
@@ -297,16 +389,51 @@ func (r *Relay) ProxyHandler() http.Handler {
 		}
 
 		up.activeHTTP.Add(1)
-		r.wg.Add(1)
-		defer func() {
-			up.activeHTTP.Add(-1)
-			r.wg.Done()
-		}()
-		up.proxy.ServeHTTP(w, req)
+		defer up.activeHTTP.Add(-1)
+
+		// Cancel in-flight HTTP proxy requests when WaitDrain force-closes after timeout.
+		proxyCtx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		stopCancel := context.AfterFunc(r.drainCtx, cancel)
+		defer stopCancel()
+
+		up.proxy.ServeHTTP(w, req.WithContext(proxyCtx))
 	})
 }
 
-// AdminHandler exposes /healthz, /readyz, /status, and POST /switch.
+// ProbeHandler exposes only unauthenticated kubelet health and readiness probes
+// (/healthz and /readyz) with no administrative control endpoints.
+func (r *Relay) ProbeHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if r.Ready() {
+			writeJSON(w, http.StatusOK, map[string]any{"status": "ready", "active": r.Active()})
+			return
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready"})
+	})
+	return mux
+}
+
+func (r *Relay) authorizeAdmin(req *http.Request) bool {
+	if r.cfg.AdminToken == "" {
+		return true
+	}
+	auth := req.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if !strings.HasPrefix(auth, prefix) {
+		return false
+	}
+	token := strings.TrimPrefix(auth, prefix)
+	return subtle.ConstantTimeCompare([]byte(token), []byte(r.cfg.AdminToken)) == 1
+}
+
+// AdminHandler exposes administrative /status and POST /switch endpoints
+// (protected by Bearer token when Config.AdminToken is configured) along with
+// /healthz and /readyz.
 func (r *Relay) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -319,10 +446,18 @@ func (r *Relay) AdminHandler() http.Handler {
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "not_ready"})
 	})
-	mux.HandleFunc("GET /status", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /status", func(w http.ResponseWriter, req *http.Request) {
+		if !r.authorizeAdmin(req) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
 		writeJSON(w, http.StatusOK, r.Status())
 	})
 	mux.HandleFunc("POST /switch", func(w http.ResponseWriter, req *http.Request) {
+		if !r.authorizeAdmin(req) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
 		var body struct {
 			Target string `json:"target"`
 		}
@@ -345,29 +480,45 @@ func (r *Relay) AdminHandler() http.Handler {
 
 // BeginDrain marks the relay not-ready so load balancers stop routing new traffic.
 func (r *Relay) BeginDrain() {
-	r.draining.Store(true)
+	r.stateMu.Lock()
+	r.draining = true
+	if r.inflight == 0 && !r.drainedClosed {
+		r.drainedClosed = true
+		close(r.drainedCh)
+	}
+	r.stateMu.Unlock()
 }
 
-// WaitDrain waits for all active HTTP and WebSocket sessions to finish, or closes
-// remaining WebSocket tunnels when timeout expires.
+// WaitDrain waits for all active HTTP and WebSocket sessions to finish, or force-closes
+// remaining sessions when timeout expires. WaitDrain is strictly bounded by timeout.
 func (r *Relay) WaitDrain(timeout time.Duration) {
 	r.BeginDrain()
-	done := make(chan struct{})
-	go func() {
-		r.wg.Wait()
-		close(done)
-	}()
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
+
 	select {
-	case <-done:
+	case <-r.drainedCh:
 		return
 	case <-timer.C:
 		for _, up := range r.upstreams {
 			up.closeAllWS()
 		}
-		<-done
+		r.drainCancel()
+
+		// Allow a tiny bounded grace for canceled goroutines to unwind without hanging.
+		grace := 50 * time.Millisecond
+		if timeout > 0 && timeout/4 < grace {
+			grace = timeout / 4
+		}
+		if grace > 0 {
+			graceTimer := time.NewTimer(grace)
+			defer graceTimer.Stop()
+			select {
+			case <-r.drainedCh:
+			case <-graceTimer.C:
+			}
+		}
 	}
 }
 
@@ -410,36 +561,75 @@ func (r *Relay) handleWebSocket(w http.ResponseWriter, req *http.Request, up *Up
 		return
 	}
 
-	backendConn, err := r.dialUpstream(req.Context(), up.Target)
+	dialCtx, dialCancel := context.WithCancel(req.Context())
+	tc := newTrackedConn(dialCancel)
+
+	// Register BEFORE dialling so concurrent Switch/drainUpstream always sees and
+	// can terminate this in-progress connection.
+	up.trackWS(tc)
+	defer func() {
+		tc.close()
+		up.untrackWS(tc)
+	}()
+
+	// Recheck active slot after registration so a switchover that already completed
+	// draining cannot miss this connection.
+	if r.active.Load() != up || r.isDraining() {
+		http.Error(w, "upstream switched during upgrade", http.StatusServiceUnavailable)
+		return
+	}
+
+	backendConn, err := r.dialUpstream(dialCtx, up.Target)
 	if err != nil {
 		http.Error(w, "failed to connect to upstream", http.StatusBadGateway)
+		return
+	}
+	if !tc.setServer(backendConn) {
+		http.Error(w, "upstream drained during connect", http.StatusServiceUnavailable)
 		return
 	}
 
 	clientConn, clientBuf, err := hijacker.Hijack()
 	if err != nil {
-		_ = backendConn.Close()
 		http.Error(w, "failed to hijack connection", http.StatusInternalServerError)
 		return
 	}
-
-	tc := &trackedConn{client: clientConn, server: backendConn}
-	up.trackWS(tc)
-	r.wg.Add(1)
-	defer func() {
-		tc.close()
-		up.untrackWS(tc)
-		r.wg.Done()
-	}()
+	if !tc.setClient(clientConn) {
+		return
+	}
 
 	// Rewrite Host header to match upstream target and forward original upgrade request.
-	outReq := req.Clone(req.Context())
+	outReq := req.Clone(dialCtx)
 	outReq.Host = up.Target.Host
 	if err := outReq.Write(backendConn); err != nil {
 		return
 	}
 
-	// Relay any bytes already buffered from the client, then pipe bidirectionally.
+	// Verify the upstream actually accepted the WebSocket upgrade with HTTP 101
+	// Switching Protocols before opening a raw bidirectional tunnel.
+	backendReader := bufio.NewReader(backendConn)
+	resp, err := http.ReadResponse(backendReader, outReq)
+	if err != nil {
+		return
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		resp.Close = true
+		resp.Header.Set("Connection", "close")
+		_ = resp.Write(clientConn)
+		_ = resp.Body.Close()
+		return
+	}
+
+	// Forward the 101 status line and headers cleanly to the client.
+	var hdr strings.Builder
+	fmt.Fprintf(&hdr, "HTTP/%d.%d %s\r\n", resp.ProtoMajor, resp.ProtoMinor, resp.Status)
+	_ = resp.Header.Write(&hdr)
+	hdr.WriteString("\r\n")
+	if _, err := io.WriteString(clientConn, hdr.String()); err != nil {
+		return
+	}
+
+	// Relay any bytes already buffered, then pipe bidirectionally.
 	var copyWG sync.WaitGroup
 	copyWG.Add(2)
 
@@ -456,8 +646,10 @@ func (r *Relay) handleWebSocket(w http.ResponseWriter, req *http.Request, up *Up
 
 	go func() {
 		defer copyWG.Done()
-		backendReader := bufio.NewReader(backendConn)
-		_, _ = io.Copy(clientConn, backendReader)
+		if n := backendReader.Buffered(); n > 0 {
+			_, _ = io.CopyN(clientConn, backendReader, int64(n))
+		}
+		_, _ = io.Copy(clientConn, backendConn)
 		if tcp, ok := clientConn.(*net.TCPConn); ok {
 			_ = tcp.CloseWrite()
 		}

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -100,6 +101,8 @@ func TestRelayBlueGreenSwitchoverAndDrain(t *testing.T) {
 	defer proxySrv.Close()
 	adminSrv := httptest.NewServer(relay.AdminHandler())
 	defer adminSrv.Close()
+	probeSrv := httptest.NewServer(relay.ProbeHandler())
+	defer probeSrv.Close()
 
 	// HTTP routes to blue initially.
 	resp, err := http.Get(proxySrv.URL + "/hello")
@@ -183,14 +186,248 @@ func TestRelayBlueGreenSwitchoverAndDrain(t *testing.T) {
 		t.Errorf("expected blue activeWs drained to 0, got %d", relay.Status().Upstreams["blue"].ActiveWS)
 	}
 
-	// Shutdown marks /readyz 503 and drains cleanly.
+	// Shutdown marks probe /readyz 503 and drains cleanly.
 	relay.WaitDrain(500 * time.Millisecond)
-	rResp, err := http.Get(adminSrv.URL + "/readyz")
+	rResp, err := http.Get(probeSrv.URL + "/readyz")
 	if err != nil {
 		t.Fatalf("GET /readyz: %v", err)
 	}
 	rResp.Body.Close()
 	if rResp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("/readyz after drain = %d, want 503", rResp.StatusCode)
+	}
+}
+
+func TestRelayAdminTokenAuthAndProbeIsolation(t *testing.T) {
+	var ready atomic.Bool
+	ready.Store(true)
+	blue := newMockUpstream("blue", &ready)
+	defer blue.Close()
+	green := newMockUpstream("green", &ready)
+	defer green.Close()
+
+	relay, err := New(Config{
+		Upstreams:     map[string]string{"blue": blue.URL, "green": green.URL},
+		InitialActive: "blue",
+		AdminToken:    "super-secret-token",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	probeSrv := httptest.NewServer(relay.ProbeHandler())
+	defer probeSrv.Close()
+	adminSrv := httptest.NewServer(relay.AdminHandler())
+	defer adminSrv.Close()
+
+	// Probe listener must NOT expose /status or /switch.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/status"},
+		{http.MethodPost, "/switch"},
+	} {
+		req, _ := http.NewRequest(tc.method, probeSrv.URL+tc.path, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("probe %s %s: %v", tc.method, tc.path, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("probe %s %s = %d, want 404", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	// Admin listener rejects missing or wrong token.
+	resp, err := http.Get(adminSrv.URL + "/status")
+	if err != nil {
+		t.Fatalf("GET /status: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /status = %d, want 401", resp.StatusCode)
+	}
+
+	// Admin listener accepts valid Bearer token.
+	req, _ := http.NewRequest(http.MethodPost, adminSrv.URL+"/switch", bytes.NewBufferString(`{"target":"green"}`))
+	req.Header.Set("Authorization", "Bearer super-secret-token")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("authenticated POST /switch: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated POST /switch = %d, want 200", resp.StatusCode)
+	}
+	if relay.Active() != "green" {
+		t.Fatalf("active = %q, want green", relay.Active())
+	}
+}
+
+type slowHijackWriter struct {
+	http.ResponseWriter
+	in   chan struct{}
+	gate chan struct{}
+}
+
+func (s slowHijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	close(s.in)
+	<-s.gate
+	return s.ResponseWriter.(http.Hijacker).Hijack()
+}
+
+func TestRelaySwitchDialRaceDrainsInProgressWS(t *testing.T) {
+	var ok atomic.Bool
+	ok.Store(true)
+	blue := newMockUpstream("blue", &ok)
+	defer blue.Close()
+	green := newMockUpstream("green", &ok)
+	defer green.Close()
+
+	relay, err := New(Config{
+		Upstreams:     map[string]string{"blue": blue.URL, "green": green.URL},
+		InitialActive: "blue",
+		DrainTimeout:  150 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	in, gate := make(chan struct{}), make(chan struct{})
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relay.ProxyHandler().ServeHTTP(slowHijackWriter{w, in, gate}, r)
+	}))
+	defer proxySrv.Close()
+
+	go func() {
+		<-in
+		_ = relay.Switch(context.Background(), "green")
+		time.Sleep(50 * time.Millisecond)
+		close(gate)
+	}()
+
+	conn, _, _ := dialUpgrade(t, proxySrv.URL)
+	defer conn.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if relay.Status().Upstreams["blue"].ActiveWS == 0 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("leaked in-progress WS on blue after switchover drain: activeWS=%d", relay.Status().Upstreams["blue"].ActiveWS)
+}
+
+func TestRelayWaitDrainBoundedWithStreamingHTTPAndConcurrentRequests(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+
+	started := make(chan struct{}, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+
+	relay, err := New(Config{
+		Upstreams:     map[string]string{"blue": upstream.URL},
+		InitialActive: "blue",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	proxySrv := httptest.NewServer(relay.ProxyHandler())
+	defer proxySrv.Close()
+
+	// Start a streaming HTTP request plus concurrent requests to exercise WaitDrain race safety.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		resp, err := http.Get(proxySrv.URL + "/stream")
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+	}()
+	<-started
+
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := http.Get(proxySrv.URL + "/concurrent")
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}()
+	}
+
+	start := time.Now()
+	relay.WaitDrain(150 * time.Millisecond)
+	elapsed := time.Since(start)
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("WaitDrain(150ms) took %v with streaming HTTP request; must stay strictly bounded", elapsed)
+	}
+}
+
+func TestRelayRejectsNon101WebSocketTunnel(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "saw:"+r.URL.Path)
+	}))
+	defer upstream.Close()
+
+	relay, err := New(Config{
+		Upstreams:     map[string]string{"blue": upstream.URL},
+		InitialActive: "blue",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	proxySrv := httptest.NewServer(relay.ProxyHandler())
+	defer proxySrv.Close()
+
+	conn, err := net.DialTimeout("tcp", proxySrv.Listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	defer conn.Close()
+
+	br := bufio.NewReader(conn)
+	_, _ = io.WriteString(conn, "GET /first HTTP/1.1\r\nHost: example\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	r1, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err != nil {
+		t.Fatalf("read first response: %v", err)
+	}
+	body1, _ := io.ReadAll(r1.Body)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusOK || string(body1) != "saw:/first" {
+		t.Fatalf("first response = %d %q, want 200 saw:/first", r1.StatusCode, string(body1))
+	}
+
+	// Attempting a second raw request on the same connection MUST fail (no tunnel opened).
+	_, _ = io.WriteString(conn, "GET /smuggled HTTP/1.1\r\nHost: example\r\n\r\n")
+	_ = conn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	r2, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+	if err == nil {
+		b2, _ := io.ReadAll(r2.Body)
+		r2.Body.Close()
+		t.Fatalf("second request smuggled through non-101 tunnel: %d %q", r2.StatusCode, string(b2))
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if got := relay.Status().Upstreams["blue"].ActiveWS; got != 0 {
+		t.Fatalf("expected ActiveWS == 0 after non-101 rejection, got %d", got)
 	}
 }
