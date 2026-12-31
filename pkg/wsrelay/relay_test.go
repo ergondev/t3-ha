@@ -672,3 +672,271 @@ func TestTLSConnImplementsCloseWrite(t *testing.T) {
 		t.Fatal("expected *tls.Conn to satisfy CloseWrite() error interface")
 	}
 }
+
+// Regression test for B1: during a clean leader shutdown/handoff where leader A
+// shuts down and leader B acquires /leaderz 1.5s later, concurrent HTTP (GET and
+// POST with body) and WebSocket clients experience zero 502/503 errors.
+func TestRelayZeroDowntimeLeaderHandoff(t *testing.T) {
+	var blueLeader, greenLeader atomic.Bool
+	blueLeader.Store(true)
+	greenLeader.Store(false)
+
+	newLeaderProbe := func(isLeader *atomic.Bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/leaderz" && isLeader.Load() {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+	}
+
+	newEchoApp := func(label string, active *atomic.Bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !active.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, "standby")
+				return
+			}
+			if isWebSocketUpgrade(r) {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					http.Error(w, "no hijack", http.StatusInternalServerError)
+					return
+				}
+				conn, buf, err := hj.Hijack()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				_, _ = buf.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Backend: " + label + "\r\n\r\n")
+				_ = buf.Flush()
+				_, _ = io.Copy(conn, buf)
+				return
+			}
+			if r.Method == http.MethodPost {
+				body, _ := io.ReadAll(r.Body)
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, label+":"+string(body))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, label)
+		}))
+	}
+
+	blueApp := newEchoApp("blue", &blueLeader)
+	defer blueApp.Close()
+	greenApp := newEchoApp("green", &greenLeader)
+	defer greenApp.Close()
+	blueProbe := newLeaderProbe(&blueLeader)
+	defer blueProbe.Close()
+	greenProbe := newLeaderProbe(&greenLeader)
+	defer greenProbe.Close()
+
+	relay, err := New(Config{
+		Upstreams: map[string]string{
+			"blue":  blueApp.URL,
+			"green": greenApp.URL,
+		},
+		ProbeURLs: map[string]string{
+			"blue":  blueProbe.URL,
+			"green": greenProbe.URL,
+		},
+		InitialActive:        "blue",
+		AutoFailover:         true,
+		LeaderProbePath:      "/leaderz",
+		FailoverInterval:     1 * time.Second,
+		FailoverRetryTimeout: 5 * time.Second,
+		ProbeTimeout:         500 * time.Millisecond,
+		DrainTimeout:         500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	proxySrv := httptest.NewServer(relay.ProxyHandler())
+	defer proxySrv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go relay.RunAutoFailover(ctx)
+
+	// Wait for initial leader reconciliation on blue.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if relay.Active() == "blue" && relay.Ready() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if relay.Active() != "blue" || !relay.Ready() {
+		t.Fatalf("relay did not become ready on blue: active=%q ready=%v", relay.Active(), relay.Ready())
+	}
+
+	var (
+		stopTraffic atomic.Bool
+		httpOK      atomic.Int64
+		postOK      atomic.Int64
+		wsOK        atomic.Int64
+		sawGreen    atomic.Bool
+		errMu       sync.Mutex
+		errs        []string
+	)
+	recordErr := func(msg string) {
+		errMu.Lock()
+		errs = append(errs, msg)
+		errMu.Unlock()
+	}
+
+	httpClient := &http.Client{Timeout: 8 * time.Second}
+	var wg sync.WaitGroup
+
+	// 2 concurrent HTTP GET workers.
+	for i := range 2 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for !stopTraffic.Load() {
+				resp, err := httpClient.Get(fmt.Sprintf("%s/get/%d", proxySrv.URL, id))
+				if err != nil {
+					recordErr(fmt.Sprintf("GET worker %d err: %v", id, err))
+					return
+				}
+				body, _ := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					recordErr(fmt.Sprintf("GET worker %d status=%d body=%q", id, resp.StatusCode, string(body)))
+					return
+				}
+				if string(body) == "green" {
+					sawGreen.Store(true)
+				}
+				httpOK.Add(1)
+				time.Sleep(25 * time.Millisecond)
+			}
+		}(i)
+	}
+
+	// 1 concurrent HTTP POST worker with non-empty body (exercises buffered retry on dial failure).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		seq := 0
+		for !stopTraffic.Load() {
+			seq++
+			payload := fmt.Sprintf("payload-%d", seq)
+			resp, err := httpClient.Post(proxySrv.URL+"/post", "text/plain", strings.NewReader(payload))
+			if err != nil {
+				recordErr(fmt.Sprintf("POST seq %d err: %v", seq, err))
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				recordErr(fmt.Sprintf("POST seq %d status=%d body=%q", seq, resp.StatusCode, string(body)))
+				return
+			}
+			if string(body) != "blue:"+payload && string(body) != "green:"+payload {
+				recordErr(fmt.Sprintf("POST seq %d unexpected body=%q", seq, string(body)))
+				return
+			}
+			if strings.HasPrefix(string(body), "green:") {
+				sawGreen.Store(true)
+			}
+			postOK.Add(1)
+			time.Sleep(35 * time.Millisecond)
+		}
+	}()
+
+	// 2 concurrent WebSocket upgrade workers.
+	for i := range 2 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			addr := strings.TrimPrefix(proxySrv.URL, "http://")
+			for !stopTraffic.Load() {
+				conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+				if err != nil {
+					recordErr(fmt.Sprintf("WS worker %d dial err: %v", id, err))
+					return
+				}
+				_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
+				_, err = io.WriteString(conn, "GET /ws HTTP/1.1\r\nHost: "+addr+"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+				if err != nil {
+					conn.Close()
+					recordErr(fmt.Sprintf("WS worker %d write upgrade err: %v", id, err))
+					return
+				}
+				br := bufio.NewReader(conn)
+				resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
+				if err != nil {
+					conn.Close()
+					recordErr(fmt.Sprintf("WS worker %d read upgrade err: %v", id, err))
+					return
+				}
+				if resp.StatusCode != http.StatusSwitchingProtocols {
+					conn.Close()
+					recordErr(fmt.Sprintf("WS worker %d status=%d, want 101", id, resp.StatusCode))
+					return
+				}
+				backend := resp.Header.Get("X-Backend")
+				if backend == "green" {
+					sawGreen.Store(true)
+				}
+				_, _ = io.WriteString(conn, "ping")
+				echo := make([]byte, 4)
+				if _, err := io.ReadFull(br, echo); err != nil {
+					conn.Close()
+					recordErr(fmt.Sprintf("WS worker %d echo err: %v", id, err))
+					return
+				}
+				conn.Close()
+				if string(echo) != "ping" {
+					recordErr(fmt.Sprintf("WS worker %d echo=%q, want ping", id, string(echo)))
+					return
+				}
+				wsOK.Add(1)
+				time.Sleep(40 * time.Millisecond)
+			}
+		}(i)
+	}
+
+	// Let steady-state traffic flow to blue briefly.
+	time.Sleep(150 * time.Millisecond)
+
+	// Simulate leader A (blue) stepping down and shutting down cleanly.
+	blueLeader.Store(false)
+	blueApp.Close()
+	blueProbe.Close()
+
+	// 1.5s handoff gap while standby (green) acquires the Lease and /leaderz flips 200.
+	time.Sleep(1500 * time.Millisecond)
+	greenLeader.Store(true)
+
+	// Wait for traffic to flow through green after handoff.
+	handoffDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(handoffDeadline) {
+		if relay.Active() == "green" && sawGreen.Load() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	stopTraffic.Store(true)
+	wg.Wait()
+
+	if len(errs) > 0 {
+		t.Fatalf("expected 0 errors during leader handoff, got %d; first=%s", len(errs), errs[0])
+	}
+	if relay.Active() != "green" {
+		t.Fatalf("active after handoff = %q, want green", relay.Active())
+	}
+	if !sawGreen.Load() {
+		t.Fatalf("no client observed traffic served by green after handoff")
+	}
+	if httpOK.Load() == 0 || postOK.Load() == 0 || wsOK.Load() == 0 {
+		t.Fatalf("insufficient traffic exercised: httpOK=%d postOK=%d wsOK=%d", httpOK.Load(), postOK.Load(), wsOK.Load())
+	}
+}

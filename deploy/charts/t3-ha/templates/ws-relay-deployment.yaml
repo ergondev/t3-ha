@@ -62,6 +62,7 @@ spec:
             - --auto-failover={{ .Values.wsRelay.autoFailover }}
             - --leader-probe-path={{ .Values.wsRelay.leaderProbePath }}
             - --failover-interval={{ .Values.wsRelay.failoverInterval }}
+            - --failover-retry-timeout={{ .Values.wsRelay.failoverRetryTimeout }}
             - --probe-timeout={{ .Values.wsRelay.probeTimeout }}
             - --drain-timeout={{ .Values.wsRelay.drainTimeout }}
             - --shutdown-delay={{ .Values.wsRelay.shutdownDelay }}

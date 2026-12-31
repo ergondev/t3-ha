@@ -115,6 +115,7 @@ wsRelay:
   autoFailover: true
   leaderProbePath: /leaderz
   failoverInterval: 1s
+  failoverRetryTimeout: 5s
   probeTimeout: 3s
   drainTimeout: 15s
   shutdownDelay: 2s

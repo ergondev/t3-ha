@@ -27,10 +27,11 @@ func main() {
 		greenProbeURL    = flag.String("green-probe-url", envOrDefault("WS_RELAY_GREEN_PROBE_URL", ""), "Optional separate probe base URL for green upstream (defaults to green-url)")
 		initialActive    = flag.String("active", envOrDefault("WS_RELAY_ACTIVE", "blue"), "Initial active upstream (blue or green)")
 		readyPath        = flag.String("ready-path", envOrDefault("WS_RELAY_READY_PATH", "/readyz"), "Upstream readiness probe path")
-		autoFailover     = flag.Bool("auto-failover", envOrDefault("WS_RELAY_AUTO_FAILOVER", "false") == "true", "Automatically follow whichever upstream reports 200 on leader-probe-path")
-		leaderProbePath  = flag.String("leader-probe-path", envOrDefault("WS_RELAY_LEADER_PROBE_PATH", "/leaderz"), "Upstream leader probe path used when --auto-failover is enabled")
-		failoverInterval = flag.Duration("failover-interval", 1*time.Second, "Leader probe interval when --auto-failover is enabled")
-		probeTimeout     = flag.Duration("probe-timeout", 3*time.Second, "Upstream readiness probe timeout")
+		autoFailover         = flag.Bool("auto-failover", envOrDefault("WS_RELAY_AUTO_FAILOVER", "false") == "true", "Automatically follow whichever upstream reports 200 on leader-probe-path")
+		leaderProbePath      = flag.String("leader-probe-path", envOrDefault("WS_RELAY_LEADER_PROBE_PATH", "/leaderz"), "Upstream leader probe path used when --auto-failover is enabled")
+		failoverInterval     = flag.Duration("failover-interval", 1*time.Second, "Leader probe interval when --auto-failover is enabled")
+		failoverRetryTimeout = flag.Duration("failover-retry-timeout", 5*time.Second, "Maximum time to hold and retry pre-response HTTP and WebSocket requests during leader failover")
+		probeTimeout         = flag.Duration("probe-timeout", 3*time.Second, "Upstream readiness probe timeout")
 		drainTimeout    = flag.Duration("drain-timeout", 15*time.Second, "Graceful drain timeout for old upstream sessions")
 		shutdownDelay   = flag.Duration("shutdown-delay", 2*time.Second, "Delay after marking /readyz 503 for endpoint propagation before closing listeners")
 		shutdownTimeout = flag.Duration("shutdown-timeout", 18*time.Second, "Total graceful shutdown budget after shutdown-delay (fits inside 30s pod grace)")
@@ -64,10 +65,11 @@ func main() {
 		ProbeURLs:        probeURLs,
 		InitialActive:    *initialActive,
 		ReadyPath:        *readyPath,
-		AutoFailover:     *autoFailover,
-		LeaderProbePath:  *leaderProbePath,
-		FailoverInterval: *failoverInterval,
-		AdminToken:       *adminToken,
+		AutoFailover:         *autoFailover,
+		LeaderProbePath:      *leaderProbePath,
+		FailoverInterval:     *failoverInterval,
+		FailoverRetryTimeout: *failoverRetryTimeout,
+		AdminToken:           *adminToken,
 		ProbeTimeout:     *probeTimeout,
 		DrainTimeout:     *drainTimeout,
 		ShutdownTimeout:  *shutdownTimeout,
@@ -120,7 +122,7 @@ func main() {
 	failoverCtx, stopFailover := context.WithCancel(ctx)
 	defer stopFailover()
 	if *autoFailover {
-		logger.Info("auto-failover enabled", "leader_probe_path", *leaderProbePath, "interval", *failoverInterval)
+		logger.Info("auto-failover enabled", "leader_probe_path", *leaderProbePath, "interval", *failoverInterval, "retry_timeout", *failoverRetryTimeout)
 		go relay.RunAutoFailover(failoverCtx)
 	}
 

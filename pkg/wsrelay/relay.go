@@ -2,6 +2,7 @@ package wsrelay
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
@@ -197,19 +198,20 @@ func (u *Upstream) activeTotal() int64 {
 
 // Config configures a blue-green WebSocket/HTTP Relay.
 type Config struct {
-	Upstreams        map[string]string
-	ProbeURLs        map[string]string
-	InitialActive    string
-	ReadyPath        string
-	AutoFailover     bool
-	LeaderProbePath  string
-	FailoverInterval time.Duration
-	AdminToken       string
-	ProbeTimeout     time.Duration
-	DrainTimeout     time.Duration
-	ShutdownTimeout  time.Duration
-	HTTPClient       *http.Client
-	Logger           *slog.Logger
+	Upstreams            map[string]string
+	ProbeURLs            map[string]string
+	InitialActive        string
+	ReadyPath            string
+	AutoFailover         bool
+	LeaderProbePath      string
+	FailoverInterval     time.Duration
+	FailoverRetryTimeout time.Duration
+	AdminToken           string
+	ProbeTimeout         time.Duration
+	DrainTimeout         time.Duration
+	ShutdownTimeout      time.Duration
+	HTTPClient           *http.Client
+	Logger               *slog.Logger
 }
 
 // Status reports the relay's current routing and connection state.
@@ -228,14 +230,24 @@ type UpstreamStatus struct {
 	ActiveWS   int64  `json:"activeWs"`
 }
 
+const (
+	failoverRetryBackoff = 50 * time.Millisecond
+	maxRetryBodyBytes    = 1 << 20 // 1 MiB
+)
+
 // Relay is a blue-green HTTP and WebSocket reverse proxy with readiness-checked
 // switchover, optional automatic leader-following failover, and graceful connection draining.
 type Relay struct {
-	cfg        Config
-	upstreams  map[string]*Upstream
-	httpClient *http.Client
-	active     atomic.Pointer[Upstream]
-	switchMu   sync.Mutex
+	cfg            Config
+	upstreams      map[string]*Upstream
+	httpClient     *http.Client
+	proxyTransport *http.Transport
+	failoverProxy  *httputil.ReverseProxy
+	active         atomic.Pointer[Upstream]
+	switchMu       sync.Mutex
+
+	probeMu       sync.Mutex
+	probeInFlight chan struct{}
 
 	notReady        atomic.Bool
 	upstreamHealthy atomic.Bool
@@ -274,6 +286,9 @@ func New(cfg Config) (*Relay, error) {
 		if cfg.FailoverInterval <= 0 {
 			cfg.FailoverInterval = 1 * time.Second
 		}
+		if cfg.FailoverRetryTimeout <= 0 {
+			cfg.FailoverRetryTimeout = 5 * time.Second
+		}
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -296,14 +311,31 @@ func New(cfg Config) (*Relay, error) {
 		return nil, fmt.Errorf("wsrelay: InitialActive %q not found in Upstreams", cfg.InitialActive)
 	}
 
+	var proxyTransport *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		proxyTransport = dt.Clone()
+	} else {
+		proxyTransport = &http.Transport{}
+	}
+
 	drainCtx, drainCancel := context.WithCancel(context.Background())
 	r := &Relay{
-		cfg:         cfg,
-		upstreams:   ups,
-		httpClient:  hc,
-		drainedCh:   make(chan struct{}),
-		drainCtx:    drainCtx,
-		drainCancel: drainCancel,
+		cfg:            cfg,
+		upstreams:      ups,
+		httpClient:     hc,
+		proxyTransport: proxyTransport,
+		drainedCh:      make(chan struct{}),
+		drainCtx:       drainCtx,
+		drainCancel:    drainCancel,
+	}
+	r.failoverProxy = &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			if cur := r.active.Load(); cur != nil {
+				pr.SetURL(cur.Target)
+			}
+			pr.SetXForwarded()
+		},
+		Transport: &failoverRoundTripper{relay: r},
 	}
 	r.active.Store(initial)
 	if !cfg.AutoFailover {
@@ -459,6 +491,245 @@ func (r *Relay) ReconcileLeader(ctx context.Context) {
 	}
 }
 
+// probeLeadersOnce triggers at most one concurrent out-of-band leader probe
+// across all waiting callers, coalescing bursts of failover retries.
+func (r *Relay) probeLeadersOnce(ctx context.Context) {
+	if !r.cfg.AutoFailover {
+		return
+	}
+	r.probeMu.Lock()
+	if r.probeInFlight != nil {
+		ch := r.probeInFlight
+		r.probeMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+		return
+	}
+	ch := make(chan struct{})
+	r.probeInFlight = ch
+	r.probeMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(r.drainCtx, r.cfg.ProbeTimeout)
+	go func() {
+		defer func() {
+			cancel()
+			r.probeMu.Lock()
+			r.probeInFlight = nil
+			r.probeMu.Unlock()
+			close(ch)
+		}()
+		r.ReconcileLeader(probeCtx)
+	}()
+
+	select {
+	case <-ch:
+	case <-ctx.Done():
+	}
+}
+
+func (r *Relay) failoverRetryTimeout() time.Duration {
+	if !r.cfg.AutoFailover || r.cfg.FailoverRetryTimeout <= 0 {
+		return 0
+	}
+	return r.cfg.FailoverRetryTimeout
+}
+
+func (r *Relay) shouldRetryFailover(retryTimeout time.Duration, deadline time.Time, ctx context.Context) bool {
+	return retryTimeout > 0 && time.Now().Before(deadline) && ctx.Err() == nil && !r.isDraining() && r.drainCtx.Err() == nil
+}
+
+func (r *Relay) waitRetryBackoff(ctx context.Context) bool {
+	timer := time.NewTimer(failoverRetryBackoff)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err() == nil && !r.isDraining() && r.drainCtx.Err() == nil
+	case <-ctx.Done():
+		return false
+	case <-r.drainCtx.Done():
+		return false
+	}
+}
+
+type trackedBody struct {
+	io.ReadCloser
+	once    sync.Once
+	onClose func()
+}
+
+func (tb *trackedBody) Close() error {
+	err := tb.ReadCloser.Close()
+	tb.once.Do(tb.onClose)
+	return err
+}
+
+type bodyReadTracker struct {
+	rc      io.ReadCloser
+	readAny atomic.Bool
+}
+
+func (b *bodyReadTracker) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.readAny.Store(true)
+	}
+	return n, err
+}
+
+func (b *bodyReadTracker) Close() error {
+	// Closed by failoverRoundTripper once all attempts complete so dial-error
+	// retries can reuse the unread body.
+	return nil
+}
+
+func (b *bodyReadTracker) wasRead() bool {
+	return b.readAny.Load()
+}
+
+type failoverRoundTripper struct {
+	relay *Relay
+}
+
+func (rt *failoverRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	r := rt.relay
+	retryTimeout := r.failoverRetryTimeout()
+
+	if retryTimeout == 0 {
+		up := r.active.Load()
+		if up == nil {
+			return nil, errors.New("wsrelay: no active upstream")
+		}
+		attemptReq := req.Clone(req.Context())
+		attemptReq.URL.Scheme = up.Target.Scheme
+		attemptReq.URL.Host = up.Target.Host
+		attemptReq.Host = up.Target.Host
+		up.activeHTTP.Add(1)
+		resp, err := r.proxyTransport.RoundTrip(attemptReq)
+		if err != nil {
+			up.activeHTTP.Add(-1)
+			return nil, err
+		}
+		resp.Body = &trackedBody{
+			ReadCloser: resp.Body,
+			onClose:    func() { up.activeHTTP.Add(-1) },
+		}
+		return resp, nil
+	}
+
+	origBody := req.Body
+	var (
+		hasBufferedBody bool
+		bufferedBody    []byte
+		tracker         *bodyReadTracker
+	)
+	if origBody != nil && origBody != http.NoBody {
+		defer origBody.Close()
+		if req.ContentLength >= 0 && req.ContentLength <= maxRetryBodyBytes {
+			b, err := io.ReadAll(io.LimitReader(origBody, maxRetryBodyBytes+1))
+			if err != nil {
+				return nil, err
+			}
+			bufferedBody = b
+			hasBufferedBody = true
+		} else {
+			tracker = &bodyReadTracker{rc: origBody}
+		}
+	}
+
+	canRetryBody := func() bool {
+		return hasBufferedBody || origBody == nil || origBody == http.NoBody || (tracker != nil && !tracker.wasRead())
+	}
+
+	deadline := time.Now().Add(retryTimeout)
+	retryCtx, retryCancel := context.WithDeadline(req.Context(), deadline)
+	defer retryCancel()
+
+	var lastErr error
+	for {
+		if r.isDraining() || r.drainCtx.Err() != nil {
+			return nil, errors.New("wsrelay: relay is draining")
+		}
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
+
+		if r.cfg.AutoFailover && !r.upstreamHealthy.Load() {
+			r.probeLeadersOnce(retryCtx)
+			if !r.upstreamHealthy.Load() {
+				if !time.Now().Before(deadline) || !r.waitRetryBackoff(retryCtx) {
+					if lastErr != nil {
+						return nil, lastErr
+					}
+					return nil, fmt.Errorf("wsrelay: no healthy leader within %v", retryTimeout)
+				}
+				continue
+			}
+		}
+
+		up := r.active.Load()
+		if up == nil {
+			if time.Now().Before(deadline) && r.waitRetryBackoff(retryCtx) {
+				continue
+			}
+			return nil, errors.New("wsrelay: no active upstream")
+		}
+
+		attemptReq := req.Clone(req.Context())
+		attemptReq.URL.Scheme = up.Target.Scheme
+		attemptReq.URL.Host = up.Target.Host
+		attemptReq.Host = up.Target.Host
+		if hasBufferedBody {
+			attemptReq.Body = io.NopCloser(bytes.NewReader(bufferedBody))
+			attemptReq.ContentLength = int64(len(bufferedBody))
+			attemptReq.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(bufferedBody)), nil
+			}
+		} else if tracker != nil {
+			attemptReq.Body = tracker
+		}
+
+		up.activeHTTP.Add(1)
+		resp, err := r.proxyTransport.RoundTrip(attemptReq)
+		if err == nil {
+			if (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable) &&
+				canRetryBody() && r.shouldRetryFailover(retryTimeout, deadline, req.Context()) {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				up.activeHTTP.Add(-1)
+				lastErr = fmt.Errorf("wsrelay: upstream %s returned status %d", up.Name, resp.StatusCode)
+				r.probeLeadersOnce(retryCtx)
+				if r.upstreamHealthy.Load() && r.active.Load() != up {
+					continue
+				}
+				if r.waitRetryBackoff(retryCtx) {
+					continue
+				}
+				return nil, lastErr
+			}
+			resp.Body = &trackedBody{
+				ReadCloser: resp.Body,
+				onClose:    func() { up.activeHTTP.Add(-1) },
+			}
+			return resp, nil
+		}
+
+		up.activeHTTP.Add(-1)
+		lastErr = err
+		if !canRetryBody() || !r.shouldRetryFailover(retryTimeout, deadline, req.Context()) {
+			return nil, err
+		}
+		r.probeLeadersOnce(retryCtx)
+		if r.upstreamHealthy.Load() && r.active.Load() != up {
+			continue
+		}
+		if !r.waitRetryBackoff(retryCtx) {
+			return nil, lastErr
+		}
+	}
+}
+
 // RunAutoFailover runs periodic leader probes until ctx is canceled.
 func (r *Relay) RunAutoFailover(ctx context.Context) {
 	if !r.cfg.AutoFailover {
@@ -587,16 +858,13 @@ func (r *Relay) ProxyHandler() http.Handler {
 			return
 		}
 
-		up.activeHTTP.Add(1)
-		defer up.activeHTTP.Add(-1)
-
 		// Cancel in-flight HTTP proxy requests when WaitDrain force-closes after timeout.
 		proxyCtx, cancel := context.WithCancel(req.Context())
 		defer cancel()
 		stopCancel := context.AfterFunc(r.drainCtx, cancel)
 		defer stopCancel()
 
-		up.proxy.ServeHTTP(w, req.WithContext(proxyCtx))
+		r.failoverProxy.ServeHTTP(w, req.WithContext(proxyCtx))
 	})
 }
 
@@ -756,69 +1024,210 @@ func (r *Relay) dialUpstream(ctx context.Context, target *url.URL) (net.Conn, er
 	}
 	dialer := &net.Dialer{Timeout: r.cfg.ProbeTimeout}
 	if target.Scheme == "https" {
-		return tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{MinVersion: tls.VersionTLS12})
+		tlsDialer := &tls.Dialer{
+			NetDialer: dialer,
+			Config:    &tls.Config{MinVersion: tls.VersionTLS12},
+		}
+		return tlsDialer.DialContext(ctx, "tcp", addr)
 	}
 	return dialer.DialContext(ctx, "tcp", addr)
 }
 
-func (r *Relay) handleWebSocket(w http.ResponseWriter, req *http.Request, up *Upstream) {
+func (r *Relay) handleWebSocket(w http.ResponseWriter, req *http.Request, initialUp *Upstream) {
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "websocket hijacking not supported", http.StatusInternalServerError)
 		return
 	}
 
-	dialCtx, dialCancel := context.WithCancel(req.Context())
-	tc := newTrackedConn(dialCancel)
+	proxyCtx, proxyCancel := context.WithCancel(req.Context())
+	defer proxyCancel()
+	stopCancel := context.AfterFunc(r.drainCtx, proxyCancel)
+	defer stopCancel()
 
-	// Register BEFORE dialling so concurrent Switch/drainUpstream always sees and
-	// can terminate this in-progress connection.
-	up.trackWS(tc)
+	retryTimeout := r.failoverRetryTimeout()
+	var (
+		deadline    time.Time
+		retryCtx    context.Context
+		retryCancel context.CancelFunc
+	)
+	if retryTimeout > 0 {
+		deadline = time.Now().Add(retryTimeout)
+		retryCtx, retryCancel = context.WithDeadline(proxyCtx, deadline)
+		defer retryCancel()
+	} else {
+		retryCtx = proxyCtx
+	}
+
+	var (
+		up            *Upstream
+		tc            *trackedConn
+		backendConn   net.Conn
+		backendReader *bufio.Reader
+		resp          *http.Response
+	)
+
+	for attempt := 0; ; attempt++ {
+		if r.isDraining() || proxyCtx.Err() != nil {
+			http.Error(w, "relay is draining", http.StatusServiceUnavailable)
+			return
+		}
+
+		if retryTimeout > 0 && r.cfg.AutoFailover && !r.upstreamHealthy.Load() {
+			r.probeLeadersOnce(retryCtx)
+			if !r.upstreamHealthy.Load() {
+				if !time.Now().Before(deadline) || !r.waitRetryBackoff(retryCtx) {
+					http.Error(w, "no healthy leader upstream", http.StatusBadGateway)
+					return
+				}
+				continue
+			}
+		}
+
+		if attempt == 0 && retryTimeout == 0 {
+			up = initialUp
+		} else {
+			up = r.active.Load()
+		}
+		if up == nil {
+			if retryTimeout > 0 && time.Now().Before(deadline) && r.waitRetryBackoff(retryCtx) {
+				continue
+			}
+			http.Error(w, "no active upstream", http.StatusServiceUnavailable)
+			return
+		}
+
+		dialCtx, dialCancel := context.WithCancel(proxyCtx)
+		tc = newTrackedConn(dialCancel)
+
+		// Register BEFORE dialling so concurrent Switch/drainUpstream always sees and
+		// can terminate this in-progress connection.
+		up.trackWS(tc)
+
+		// Recheck active slot after registration so a switchover that already completed
+		// draining cannot miss this connection.
+		if r.isDraining() {
+			tc.close()
+			up.untrackWS(tc)
+			http.Error(w, "relay is draining", http.StatusServiceUnavailable)
+			return
+		}
+		if r.active.Load() != up {
+			tc.close()
+			up.untrackWS(tc)
+			if retryTimeout > 0 && time.Now().Before(deadline) {
+				continue
+			}
+			http.Error(w, "upstream switched during upgrade", http.StatusServiceUnavailable)
+			return
+		}
+
+		var err error
+		backendConn, err = r.dialUpstream(dialCtx, up.Target)
+		if err != nil {
+			tc.close()
+			up.untrackWS(tc)
+			if r.shouldRetryFailover(retryTimeout, deadline, proxyCtx) {
+				r.probeLeadersOnce(retryCtx)
+				if r.upstreamHealthy.Load() && r.active.Load() != up {
+					continue
+				}
+				if r.waitRetryBackoff(retryCtx) {
+					continue
+				}
+			}
+			http.Error(w, "failed to connect to upstream", http.StatusBadGateway)
+			return
+		}
+		if !tc.setServer(backendConn) {
+			tc.close()
+			up.untrackWS(tc)
+			if !r.isDraining() && r.shouldRetryFailover(retryTimeout, deadline, proxyCtx) {
+				continue
+			}
+			http.Error(w, "upstream drained during connect", http.StatusServiceUnavailable)
+			return
+		}
+
+		// Rewrite Host header to match upstream target and forward original upgrade request.
+		outReq := req.Clone(dialCtx)
+		outReq.Host = up.Target.Host
+		outReq.Body = http.NoBody
+		if err := outReq.Write(backendConn); err != nil {
+			tc.close()
+			up.untrackWS(tc)
+			if r.shouldRetryFailover(retryTimeout, deadline, proxyCtx) {
+				r.probeLeadersOnce(retryCtx)
+				if r.upstreamHealthy.Load() && r.active.Load() != up {
+					continue
+				}
+				if r.waitRetryBackoff(retryCtx) {
+					continue
+				}
+			}
+			http.Error(w, "failed to forward upgrade to upstream", http.StatusBadGateway)
+			return
+		}
+
+		// Verify the upstream actually accepted the WebSocket upgrade with HTTP 101
+		// Switching Protocols before hijacking clientConn and opening a raw bidirectional tunnel.
+		backendReader = bufio.NewReader(backendConn)
+		resp, err = http.ReadResponse(backendReader, outReq)
+		if err != nil {
+			tc.close()
+			up.untrackWS(tc)
+			if r.shouldRetryFailover(retryTimeout, deadline, proxyCtx) {
+				r.probeLeadersOnce(retryCtx)
+				if r.upstreamHealthy.Load() && r.active.Load() != up {
+					continue
+				}
+				if r.waitRetryBackoff(retryCtx) {
+					continue
+				}
+			}
+			http.Error(w, "failed to read upstream upgrade response", http.StatusBadGateway)
+			return
+		}
+
+		if (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable) &&
+			r.shouldRetryFailover(retryTimeout, deadline, proxyCtx) {
+			_ = resp.Body.Close()
+			tc.close()
+			up.untrackWS(tc)
+			r.probeLeadersOnce(retryCtx)
+			if r.upstreamHealthy.Load() && r.active.Load() != up {
+				continue
+			}
+			if r.waitRetryBackoff(retryCtx) {
+				continue
+			}
+			http.Error(w, "upstream unavailable during failover", resp.StatusCode)
+			return
+		}
+
+		break
+	}
+
 	defer func() {
 		tc.close()
 		up.untrackWS(tc)
 	}()
 
-	// Recheck active slot after registration so a switchover that already completed
-	// draining cannot miss this connection.
-	if r.active.Load() != up || r.isDraining() {
-		http.Error(w, "upstream switched during upgrade", http.StatusServiceUnavailable)
-		return
-	}
-
-	backendConn, err := r.dialUpstream(dialCtx, up.Target)
-	if err != nil {
-		http.Error(w, "failed to connect to upstream", http.StatusBadGateway)
-		return
-	}
-	if !tc.setServer(backendConn) {
-		http.Error(w, "upstream drained during connect", http.StatusServiceUnavailable)
-		return
-	}
-
 	clientConn, clientBuf, err := hijacker.Hijack()
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		http.Error(w, "failed to hijack connection", http.StatusInternalServerError)
 		return
 	}
 	if !tc.setClient(clientConn) {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		return
 	}
 
-	// Rewrite Host header to match upstream target and forward original upgrade request.
-	outReq := req.Clone(dialCtx)
-	outReq.Host = up.Target.Host
-	if err := outReq.Write(backendConn); err != nil {
-		return
-	}
-
-	// Verify the upstream actually accepted the WebSocket upgrade with HTTP 101
-	// Switching Protocols before opening a raw bidirectional tunnel.
-	backendReader := bufio.NewReader(backendConn)
-	resp, err := http.ReadResponse(backendReader, outReq)
-	if err != nil {
-		return
-	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		resp.Close = true
 		resp.Header.Set("Connection", "close")
