@@ -1,3 +1,6 @@
+{{- if and .Values.persistence.enabled (eq .Values.persistence.mode "perReplica") (gt (int .Values.statefulset.replicas) 1) -}}
+{{- fail "persistence.mode=perReplica is not supported when statefulset.replicas > 1 because failover would land on a different volume; use persistence.mode=shared or set statefulset.replicas=1" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:

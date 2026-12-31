@@ -2,6 +2,8 @@
 {{- $fullname := include "t3-ha.fullname" . -}}
 {{- $defaultBlue := printf "http://%s-0.%s:%v" $fullname $fullname .Values.app.port -}}
 {{- $defaultGreen := printf "http://%s-1.%s:%v" $fullname $fullname .Values.app.port -}}
+{{- $defaultBlueProbe := printf "http://%s-0.%s:%v" $fullname $fullname .Values.supervisor.probePort -}}
+{{- $defaultGreenProbe := printf "http://%s-1.%s:%v" $fullname $fullname .Values.supervisor.probePort -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -45,8 +47,21 @@ spec:
             - --admin-addr={{ .Values.wsRelay.adminBindAddress }}:{{ .Values.wsRelay.adminPort }}
             - --blue-url={{ default $defaultBlue .Values.wsRelay.blueUrl }}
             - --green-url={{ default $defaultGreen .Values.wsRelay.greenUrl }}
+            {{- if .Values.wsRelay.blueProbeUrl }}
+            - --blue-probe-url={{ .Values.wsRelay.blueProbeUrl }}
+            {{- else if not .Values.wsRelay.blueUrl }}
+            - --blue-probe-url={{ $defaultBlueProbe }}
+            {{- end }}
+            {{- if .Values.wsRelay.greenProbeUrl }}
+            - --green-probe-url={{ .Values.wsRelay.greenProbeUrl }}
+            {{- else if not .Values.wsRelay.greenUrl }}
+            - --green-probe-url={{ $defaultGreenProbe }}
+            {{- end }}
             - --active={{ .Values.wsRelay.initialActive }}
             - --ready-path={{ .Values.wsRelay.readyPath }}
+            - --auto-failover={{ .Values.wsRelay.autoFailover }}
+            - --leader-probe-path={{ .Values.wsRelay.leaderProbePath }}
+            - --failover-interval={{ .Values.wsRelay.failoverInterval }}
             - --probe-timeout={{ .Values.wsRelay.probeTimeout }}
             - --drain-timeout={{ .Values.wsRelay.drainTimeout }}
             - --shutdown-delay={{ .Values.wsRelay.shutdownDelay }}

@@ -31,6 +31,10 @@ func TestHelmTemplateHAAndLeastPrivilegeRBAC(t *testing.T) {
 		"--probe-addr=:8081",
 		"--blue-url=http://t3-ha-0.t3-ha:3773",
 		"--green-url=http://t3-ha-1.t3-ha:3773",
+		"--blue-probe-url=http://t3-ha-0.t3-ha:8081",
+		"--green-probe-url=http://t3-ha-1.t3-ha:8081",
+		"--auto-failover=true",
+		"--leader-probe-path=/leaderz",
 		"runAsNonRoot: true",
 	} {
 		if !strings.Contains(out, want) {
@@ -62,10 +66,35 @@ func TestHelmTemplateHAAndLeastPrivilegeRBAC(t *testing.T) {
 		"name: t3-ha-snapshot",
 		"volumesnapshots",
 		"serviceAccountName: t3-ha-snapshot",
+		"helm.sh/hook: pre-upgrade",
+		`helm.sh/hook-weight: "-10"`,
+		"helm.sh/hook-delete-policy: before-hook-creation",
 	} {
 		if !strings.Contains(snapOut, want) {
 			t.Errorf("snapshot helm template missing %q", want)
 		}
+	}
+	if count := strings.Count(snapOut, `helm.sh/hook-weight: "-10"`); count != 3 {
+		t.Errorf("expected 3 pre-upgrade weight -10 resources (ServiceAccount, Role, RoleBinding), got %d", count)
+	}
+
+	// persistence.mode=perReplica with replicas > 1 MUST fail closed.
+	perReplicaFail, err := exec.Command("helm", "template", "t3-ha", "deploy/charts/t3-ha",
+		"--set", "persistence.mode=perReplica",
+		"--set", "statefulset.replicas=2",
+	).CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected helm template to fail for perReplica with replicas=2:\n%s", string(perReplicaFail))
+	}
+
+	// persistence.mode=perReplica with replicas=1 must succeed.
+	perReplicaOK, err := exec.Command("helm", "template", "t3-ha", "deploy/charts/t3-ha",
+		"--set", "persistence.mode=perReplica",
+		"--set", "statefulset.replicas=1",
+		"--set", "persistence.accessModes[0]=ReadWriteOnce",
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("expected helm template to succeed for perReplica with replicas=1: %v\n%s", err, string(perReplicaOK))
 	}
 
 	// Disabling serviceAccount.writer.create without an explicit name MUST fail (never bind to default).

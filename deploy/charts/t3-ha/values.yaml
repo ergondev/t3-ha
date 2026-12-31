@@ -106,7 +106,15 @@ wsRelay:
   # when left empty. Override with distinct blue/green Service URLs for blue-green deploys.
   blueUrl: ""
   greenUrl: ""
+  # Optional separate probe URLs for supervisor /leaderz checks. Default to the StatefulSet
+  # pod probe port (<supervisor.probePort>) when blueUrl/greenUrl are left empty.
+  blueProbeUrl: ""
+  greenProbeUrl: ""
   readyPath: /readyz
+  # Automatically probe /leaderz on blue and green and follow the active Lease holder.
+  autoFailover: true
+  leaderProbePath: /leaderz
+  failoverInterval: 1s
   probeTimeout: 3s
   drainTimeout: 15s
   shutdownDelay: 2s

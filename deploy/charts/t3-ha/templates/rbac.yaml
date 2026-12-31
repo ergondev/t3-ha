@@ -49,6 +49,10 @@ metadata:
   labels:
     {{- include "t3-ha.labels" . | nindent 4 }}
     app.kubernetes.io/component: snapshot
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
 rules:
   - apiGroups:
       - snapshot.storage.k8s.io
@@ -68,6 +72,10 @@ metadata:
   labels:
     {{- include "t3-ha.labels" . | nindent 4 }}
     app.kubernetes.io/component: snapshot
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
 subjects:
   - kind: ServiceAccount
     name: {{ include "t3-ha.snapshotServiceAccountName" . }}
