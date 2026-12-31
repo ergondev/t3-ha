@@ -25,12 +25,12 @@ func main() {
 	pvcName := fs.String("pvc-name", envOrDefault("T3_HA_PVC_NAME", ""), "Source PersistentVolumeClaim name")
 	snapshotClass := fs.String("snapshot-class", envOrDefault("T3_HA_SNAPSHOT_CLASS", ""), "CSI VolumeSnapshotClass name")
 	snapshotName := fs.String("snapshot-name", "", "Explicit VolumeSnapshot name")
-	keep := fs.Int("keep", 3, "Number of pre-upgrade snapshots to retain during prune")
+	keep := fs.Int("keep", 3, "Number of readyToUse pre-upgrade snapshots to retain during prune (>= 1)")
 	timeout := fs.Duration("timeout", 5*time.Minute, "Timeout waiting for snapshot readyToUse")
 	pollInterval := fs.Duration("poll-interval", 2*time.Second, "Poll interval waiting for snapshot readyToUse")
 	storageClass := fs.String("storage-class", "", "StorageClassName for rollback PVC manifest")
 	targetPVC := fs.String("target-pvc", "", "Target PVC name for rollback manifest")
-	size := fs.String("size", "10Gi", "Requested storage size for rollback PVC manifest")
+	size := fs.String("size", "", "Requested storage size for rollback PVC manifest (defaults to snapshot status.restoreSize or 10Gi)")
 	_ = fs.Parse(os.Args[2:])
 
 	if *namespace == "" {
@@ -42,18 +42,29 @@ func main() {
 	}
 
 	if subcmd == "rollback-manifest" {
-		yaml, err := snapshot.RenderRollbackPVCManifest(snapshot.RollbackPVCOptions{
+		opts := snapshot.RollbackPVCOptions{
 			Namespace:        *namespace,
 			TargetPVCName:    *targetPVC,
 			SnapshotName:     *snapshotName,
 			StorageClassName: *storageClass,
 			Size:             *size,
-		})
+		}
+		if opts.Size == "" && *snapshotName != "" {
+			if kc, err := k8sclient.NewInCluster(); err == nil {
+				sc := snapshot.NewK8sSnapshotClient(kc)
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				if snap, err := sc.Get(ctx, *namespace, *snapshotName); err == nil && snap.Status != nil && snap.Status.RestoreSize != "" {
+					opts.RestoreSize = snap.Status.RestoreSize
+				}
+				cancel()
+			}
+		}
+		manifest, err := snapshot.RenderRollbackPVCManifest(opts)
 		if err != nil {
 			logger.Error("failed to render rollback manifest", "err", err)
 			os.Exit(1)
 		}
-		fmt.Print(yaml)
+		fmt.Print(manifest)
 		return
 	}
 
@@ -84,13 +95,18 @@ func main() {
 			os.Exit(1)
 		}
 		logger.Info("created pre-upgrade snapshot", "name", snap.Metadata.Name, "pvc", *pvcName)
-		if _, err := mgr.WaitReady(ctx, *namespace, snap.Metadata.Name, *pollInterval); err != nil {
+		readySnap, err := mgr.WaitReady(ctx, *namespace, snap.Metadata.Name, *pollInterval)
+		if err != nil {
 			logger.Error("snapshot did not become ready", "name", snap.Metadata.Name, "err", err)
 			os.Exit(1)
 		}
-		logger.Info("snapshot readyToUse=true", "name", snap.Metadata.Name)
-		if *keep >= 0 {
-			deleted, err := mgr.PruneOld(ctx, *namespace, *pvcName, *keep)
+		restoreSize := ""
+		if readySnap.Status != nil {
+			restoreSize = readySnap.Status.RestoreSize
+		}
+		logger.Info("snapshot readyToUse=true", "name", snap.Metadata.Name, "restoreSize", restoreSize)
+		if *keep >= 1 {
+			deleted, err := mgr.PruneOld(ctx, *namespace, *pvcName, *keep, snap.Metadata.Name)
 			if err != nil {
 				logger.Warn("snapshot pruning failed", "err", err)
 			} else if len(deleted) > 0 {

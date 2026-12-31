@@ -36,7 +36,8 @@ func (f *fakeSnapshotClient) Get(_ context.Context, ns, name string) (*VolumeSna
 	cp := *s
 	if f.getSeq >= 2 && s.Status == nil {
 		ready := true
-		cp.Status = &VolumeSnapshotStatus{ReadyToUse: &ready, RestoreSize: "10Gi"}
+		cp.Status = &VolumeSnapshotStatus{ReadyToUse: &ready, RestoreSize: "25Gi"}
+		s.Status = cp.Status
 	}
 	return &cp, nil
 }
@@ -68,6 +69,8 @@ func (f *fakeSnapshotClient) Delete(_ context.Context, ns, name string) error {
 	delete(f.items, snapKey(ns, name))
 	return nil
 }
+
+func boolPtr(b bool) *bool { return &b }
 
 func TestManagerCreateWaitReadyAndPrune(t *testing.T) {
 	fake := newFakeSnapshotClient()
@@ -104,15 +107,80 @@ func TestManagerCreateWaitReadyAndPrune(t *testing.T) {
 		t.Fatalf("expected snapshot readyToUse=true, got %+v", readySnap.Status)
 	}
 
-	// Create 2 more snapshots and prune keeping 2 newest.
-	_, _ = mgr.CreatePreUpgrade(context.Background(), CreateOptions{Namespace: "t3", PVCName: "data-t3-0"})
-	_, _ = mgr.CreatePreUpgrade(context.Background(), CreateOptions{Namespace: "t3", PVCName: "data-t3-0"})
-	deleted, err := mgr.PruneOld(context.Background(), "t3", "data-t3-0", 2)
+	// Create 2 more ready snapshots and prune keeping 2 newest.
+	s2, _ := mgr.CreatePreUpgrade(context.Background(), CreateOptions{Namespace: "t3", PVCName: "data-t3-0"})
+	s3, _ := mgr.CreatePreUpgrade(context.Background(), CreateOptions{Namespace: "t3", PVCName: "data-t3-0"})
+	fake.items[snapKey("t3", s2.Metadata.Name)].Status = &VolumeSnapshotStatus{ReadyToUse: boolPtr(true)}
+	fake.items[snapKey("t3", s3.Metadata.Name)].Status = &VolumeSnapshotStatus{ReadyToUse: boolPtr(true)}
+
+	deleted, err := mgr.PruneOld(context.Background(), "t3", "data-t3-0", 2, s3.Metadata.Name)
 	if err != nil {
 		t.Fatalf("PruneOld: %v", err)
 	}
 	if len(deleted) != 1 || deleted[0] != s1.Metadata.Name {
 		t.Fatalf("deleted = %v, want [%s]", deleted, s1.Metadata.Name)
+	}
+}
+
+func TestLongPVCNamesDoNotTruncateTimestampOrCollide(t *testing.T) {
+	pvc := "data-production-t3-code-workspace-t3-ha-0"
+	a := formatPreUpgradeSnapshotName(pvc, "20261231-100000")
+	b := formatPreUpgradeSnapshotName(pvc, "20261231-235959")
+	c := formatPreUpgradeSnapshotName("data-production-t3-code-workspace-t3-ha-1", "20261231-100000")
+
+	for _, name := range []string{a, b, c} {
+		if len(name) > 63 {
+			t.Errorf("snapshot name %q exceeds 63 chars (%d)", name, len(name))
+		}
+	}
+	if a == b {
+		t.Fatalf("same-day snapshots for long PVC collided: %q == %q", a, b)
+	}
+	if a == c {
+		t.Fatalf("distinct long PVCs with shared prefix collided: %q == %q", a, c)
+	}
+	if !strings.HasSuffix(a, "-20261231-100000") || !strings.HasSuffix(b, "-20261231-235959") {
+		t.Fatalf("timestamps were truncated: a=%q b=%q", a, b)
+	}
+}
+
+func TestPruneOldOnlyReadyToUseAndProtectsNewSnapshot(t *testing.T) {
+	fake := newFakeSnapshotClient()
+	mgr, _ := NewManager(fake)
+
+	if _, err := mgr.PruneOld(context.Background(), "t3", "pvc-0", 0); err == nil {
+		t.Fatal("expected error for keep < 1")
+	}
+
+	fake.items["t3/snap-old-ready"] = &VolumeSnapshot{
+		Metadata: ObjectMeta{Name: "snap-old-ready", Namespace: "t3", CreationTimestamp: "2026-12-31T08:00:00Z"},
+		Status:   &VolumeSnapshotStatus{ReadyToUse: boolPtr(true)},
+	}
+	fake.items["t3/snap-new-ready"] = &VolumeSnapshot{
+		Metadata: ObjectMeta{Name: "snap-new-ready", Namespace: "t3", CreationTimestamp: "2026-12-31T09:00:00Z"},
+		Status:   &VolumeSnapshotStatus{ReadyToUse: boolPtr(true)},
+	}
+	fake.items["t3/snap-unready-newest"] = &VolumeSnapshot{
+		Metadata: ObjectMeta{Name: "snap-unready-newest", Namespace: "t3", CreationTimestamp: "2026-12-31T10:00:00Z"},
+		Status:   &VolumeSnapshotStatus{ReadyToUse: boolPtr(false)},
+	}
+
+	// Keep 2: only 2 readyToUse snapshots exist, so unready snapshot must NOT evict snap-old-ready.
+	deleted, err := mgr.PruneOld(context.Background(), "t3", "pvc-0", 2)
+	if err != nil {
+		t.Fatalf("PruneOld(keep=2): %v", err)
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("expected 0 deleted when only 2 ready snapshots exist, got %v", deleted)
+	}
+
+	// Keep 1 while protecting snap-old-ready: protected snapshot must never be deleted.
+	deleted, err = mgr.PruneOld(context.Background(), "t3", "pvc-0", 1, "snap-old-ready")
+	if err != nil {
+		t.Fatalf("PruneOld(keep=1, protect): %v", err)
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("expected protected snapshot not deleted, got %v", deleted)
 	}
 }
 
@@ -131,30 +199,51 @@ func TestWaitReadyReturnsSnapshotError(t *testing.T) {
 	}
 }
 
-func TestRenderRollbackPVCManifest(t *testing.T) {
-	yaml, err := RenderRollbackPVCManifest(RollbackPVCOptions{
-		Namespace:        "t3",
-		TargetPVCName:    "data-t3-0-restored",
-		SnapshotName:     "data-t3-0-pre-upgrade-20261231-100100",
-		StorageClassName: "standard",
-		Size:             "20Gi",
-	})
+func TestRenderRollbackPVCManifestRestoreSizeAndSafeSerialization(t *testing.T) {
+	snap := &VolumeSnapshot{
+		Metadata: ObjectMeta{Name: "snap-1", Namespace: "t3"},
+		Status:   &VolumeSnapshotStatus{ReadyToUse: boolPtr(true), RestoreSize: "42Gi"},
+	}
+	opts := RollbackPVCOptionsFromSnapshot(snap, "data-t3-0-restored", "standard", "ReadWriteMany")
+	manifest, err := RenderRollbackPVCManifest(opts)
 	if err != nil {
 		t.Fatalf("RenderRollbackPVCManifest: %v", err)
 	}
-	for _, want := range []string{
-		"apiVersion: v1",
-		"kind: PersistentVolumeClaim",
-		"name: data-t3-0-restored",
-		"storageClassName: standard",
-		"apiGroup: snapshot.storage.k8s.io",
-		"kind: VolumeSnapshot",
-		"name: data-t3-0-pre-upgrade-20261231-100100",
-		"storage: 20Gi",
-	} {
-		if !strings.Contains(yaml, want) {
-			t.Errorf("manifest missing %q:\n%s", want, yaml)
-		}
+
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(manifest), &parsed); err != nil {
+		t.Fatalf("manifest is not valid JSON/YAML: %v\n%s", err, manifest)
+	}
+	if parsed["apiVersion"] != "v1" || parsed["kind"] != "PersistentVolumeClaim" {
+		t.Fatalf("unexpected gvk: %v / %v", parsed["apiVersion"], parsed["kind"])
+	}
+	spec := parsed["spec"].(map[string]any)
+	reqs := spec["resources"].(map[string]any)["requests"].(map[string]any)
+	if reqs["storage"] != "42Gi" {
+		t.Fatalf("storage = %v, want 42Gi (from status.restoreSize)", reqs["storage"])
+	}
+	ds := spec["dataSource"].(map[string]any)
+	if ds["apiGroup"] != "snapshot.storage.k8s.io" || ds["kind"] != "VolumeSnapshot" || ds["name"] != "snap-1" {
+		t.Fatalf("unexpected dataSource: %+v", ds)
+	}
+
+	// Verify injection attempt in StorageClassName stays safely quoted as a single JSON string.
+	injManifest, err := RenderRollbackPVCManifest(RollbackPVCOptions{
+		Namespace:        "t3",
+		TargetPVCName:    "pvc-restored",
+		SnapshotName:     "snap-1",
+		StorageClassName: "std\n  injectedKey: evil",
+	})
+	if err != nil {
+		t.Fatalf("injection manifest: %v", err)
+	}
+	var injParsed map[string]any
+	if err := json.Unmarshal([]byte(injManifest), &injParsed); err != nil {
+		t.Fatalf("injection manifest failed JSON parse: %v", err)
+	}
+	injSpec := injParsed["spec"].(map[string]any)
+	if _, exists := injSpec["injectedKey"]; exists {
+		t.Fatal("YAML/JSON injection succeeded: injectedKey appeared in spec")
 	}
 }
 

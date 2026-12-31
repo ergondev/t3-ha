@@ -2,6 +2,9 @@ package snapshot
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -177,7 +180,7 @@ func (m *Manager) CreatePreUpgrade(ctx context.Context, opts CreateOptions) (*Vo
 	name := opts.SnapshotName
 	if name == "" {
 		ts := m.now().UTC().Format("20060102-150405")
-		name = sanitizeName(opts.PVCName + "-pre-upgrade-" + ts)
+		name = formatPreUpgradeSnapshotName(opts.PVCName, ts)
 	}
 	labels := map[string]string{
 		LabelManagedBy: "t3-ha",
@@ -242,33 +245,52 @@ func (m *Manager) WaitReady(ctx context.Context, namespace, name string, pollInt
 	}
 }
 
-// PruneOld keeps the newest keep pre-upgrade VolumeSnapshots for pvcName and
-// deletes any older ones, returning the deleted snapshot names.
-func (m *Manager) PruneOld(ctx context.Context, namespace, pvcName string, keep int) ([]string, error) {
-	if keep < 0 {
-		return nil, errors.New("snapshot: keep must be >= 0")
+// PruneOld keeps the newest keep readyToUse pre-upgrade VolumeSnapshots for pvcName
+// and deletes older readyToUse snapshots, never deleting any snapshot listed in
+// protectNames. keep must be >= 1.
+func (m *Manager) PruneOld(ctx context.Context, namespace, pvcName string, keep int, protectNames ...string) ([]string, error) {
+	if keep < 1 {
+		return nil, errors.New("snapshot: keep must be >= 1")
 	}
 	selector := fmt.Sprintf("%s=%s,%s=%s", LabelPVC, pvcName, LabelPurpose, PurposePreUp)
 	list, err := m.client.List(ctx, namespace, selector)
 	if err != nil {
 		return nil, err
 	}
-	items := make([]VolumeSnapshot, len(list.Items))
-	copy(items, list.Items)
-	sort.Slice(items, func(i, j int) bool {
-		ti, _ := time.Parse(time.RFC3339, items[i].Metadata.CreationTimestamp)
-		tj, _ := time.Parse(time.RFC3339, items[j].Metadata.CreationTimestamp)
+
+	protected := make(map[string]bool, len(protectNames))
+	for _, n := range protectNames {
+		if n != "" {
+			protected[n] = true
+		}
+	}
+
+	// Only consider snapshots with status.readyToUse == true so unready or failed
+	// snapshots never displace known-good restore points.
+	readyItems := make([]VolumeSnapshot, 0, len(list.Items))
+	for _, s := range list.Items {
+		if s.Status != nil && s.Status.ReadyToUse != nil && *s.Status.ReadyToUse {
+			readyItems = append(readyItems, s)
+		}
+	}
+
+	sort.Slice(readyItems, func(i, j int) bool {
+		ti, _ := time.Parse(time.RFC3339, readyItems[i].Metadata.CreationTimestamp)
+		tj, _ := time.Parse(time.RFC3339, readyItems[j].Metadata.CreationTimestamp)
 		if !ti.Equal(tj) {
 			return ti.After(tj)
 		}
-		return items[i].Metadata.Name > items[j].Metadata.Name
+		return readyItems[i].Metadata.Name > readyItems[j].Metadata.Name
 	})
 
-	if len(items) <= keep {
+	if len(readyItems) <= keep {
 		return nil, nil
 	}
 	var deleted []string
-	for _, snap := range items[keep:] {
+	for _, snap := range readyItems[keep:] {
+		if protected[snap.Metadata.Name] {
+			continue
+		}
 		if err := m.client.Delete(ctx, namespace, snap.Metadata.Name); err != nil {
 			return deleted, fmt.Errorf("delete snapshot %s/%s: %w", namespace, snap.Metadata.Name, err)
 		}
@@ -285,10 +307,30 @@ type RollbackPVCOptions struct {
 	StorageClassName string
 	AccessMode       string
 	Size             string
+	RestoreSize      string
 }
 
-// RenderRollbackPVCManifest returns a standard v1/PersistentVolumeClaim YAML
-// manifest that restores data from a snapshot.storage.k8s.io VolumeSnapshot.
+// RollbackPVCOptionsFromSnapshot populates RollbackPVCOptions from a ready VolumeSnapshot,
+// preserving its status.restoreSize so the restored PVC is never undersized.
+func RollbackPVCOptionsFromSnapshot(snap *VolumeSnapshot, targetPVCName, storageClassName, accessMode string) RollbackPVCOptions {
+	opts := RollbackPVCOptions{
+		TargetPVCName:    targetPVCName,
+		StorageClassName: storageClassName,
+		AccessMode:       accessMode,
+	}
+	if snap != nil {
+		opts.Namespace = snap.Metadata.Namespace
+		opts.SnapshotName = snap.Metadata.Name
+		if snap.Status != nil && snap.Status.RestoreSize != "" {
+			opts.RestoreSize = snap.Status.RestoreSize
+		}
+	}
+	return opts
+}
+
+// RenderRollbackPVCManifest returns a standard v1/PersistentVolumeClaim manifest
+// serialized safely as JSON (valid Kubernetes YAML 1.2) that restores data from a
+// snapshot.storage.k8s.io VolumeSnapshot.
 func RenderRollbackPVCManifest(opts RollbackPVCOptions) (string, error) {
 	if opts.Namespace == "" {
 		return "", errors.New("snapshot: Namespace is required")
@@ -302,35 +344,71 @@ func RenderRollbackPVCManifest(opts RollbackPVCOptions) (string, error) {
 	if opts.AccessMode == "" {
 		opts.AccessMode = "ReadWriteOnce"
 	}
-	if opts.Size == "" {
-		opts.Size = "10Gi"
+	storageSize := opts.Size
+	if storageSize == "" {
+		storageSize = opts.RestoreSize
+	}
+	if storageSize == "" {
+		storageSize = "10Gi"
 	}
 
-	var b strings.Builder
-	b.WriteString("apiVersion: v1\n")
-	b.WriteString("kind: PersistentVolumeClaim\n")
-	b.WriteString("metadata:\n")
-	fmt.Fprintf(&b, "  name: %s\n", opts.TargetPVCName)
-	fmt.Fprintf(&b, "  namespace: %s\n", opts.Namespace)
-	b.WriteString("  labels:\n")
-	b.WriteString("    app.kubernetes.io/managed-by: t3-ha\n")
-	b.WriteString("spec:\n")
-	b.WriteString("  accessModes:\n")
-	fmt.Fprintf(&b, "    - %s\n", opts.AccessMode)
-	if opts.StorageClassName != "" {
-		fmt.Fprintf(&b, "  storageClassName: %s\n", opts.StorageClassName)
+	spec := map[string]any{
+		"accessModes": []string{opts.AccessMode},
+		"dataSource": map[string]any{
+			"apiGroup": "snapshot.storage.k8s.io",
+			"kind":     "VolumeSnapshot",
+			"name":     opts.SnapshotName,
+		},
+		"resources": map[string]any{
+			"requests": map[string]any{
+				"storage": storageSize,
+			},
+		},
 	}
-	b.WriteString("  dataSource:\n")
-	b.WriteString("    apiGroup: snapshot.storage.k8s.io\n")
-	b.WriteString("    kind: VolumeSnapshot\n")
-	fmt.Fprintf(&b, "    name: %s\n", opts.SnapshotName)
-	b.WriteString("  resources:\n")
-	b.WriteString("    requests:\n")
-	fmt.Fprintf(&b, "      storage: %s\n", opts.Size)
-	return b.String(), nil
+	if opts.StorageClassName != "" {
+		spec["storageClassName"] = opts.StorageClassName
+	}
+
+	manifest := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "PersistentVolumeClaim",
+		"metadata": map[string]any{
+			"name":      opts.TargetPVCName,
+			"namespace": opts.Namespace,
+			"labels": map[string]string{
+				LabelManagedBy: "t3-ha",
+			},
+		},
+		"spec": spec,
+	}
+
+	data, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return "", fmt.Errorf("snapshot: marshal rollback manifest: %w", err)
+	}
+	return string(data) + "\n", nil
 }
 
-func sanitizeName(raw string) string {
+// formatPreUpgradeSnapshotName builds a <=63-char DNS-1123 VolumeSnapshot name
+// that embeds a deterministic hash of pvcName and always preserves the full
+// timestamp suffix so long PVC names never truncate the timestamp or collide.
+func formatPreUpgradeSnapshotName(pvcName, ts string) string {
+	sum := sha256.Sum256([]byte(pvcName))
+	hashHex := hex.EncodeToString(sum[:4]) // 8 hex chars
+	suffix := "-" + hashHex + "-pre-" + ts // 29 chars for YYYYMMDD-HHMMSS
+
+	maxPrefix := 63 - len(suffix)
+	prefix := sanitizeDNSLabel(pvcName)
+	if len(prefix) > maxPrefix {
+		prefix = strings.TrimRight(prefix[:maxPrefix], "-")
+	}
+	if prefix == "" {
+		prefix = "pvc"
+	}
+	return prefix + suffix
+}
+
+func sanitizeDNSLabel(raw string) string {
 	s := strings.ToLower(raw)
 	var b strings.Builder
 	for _, r := range s {
@@ -340,9 +418,5 @@ func sanitizeName(raw string) string {
 			b.WriteByte('-')
 		}
 	}
-	out := strings.Trim(b.String(), "-")
-	if len(out) > 63 {
-		out = strings.TrimRight(out[:63], "-")
-	}
-	return out
+	return strings.Trim(b.String(), "-")
 }
