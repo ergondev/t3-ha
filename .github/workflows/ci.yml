@@ -9,16 +9,82 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
-    name: Go vet, test, build & invariants
+  changes:
+    name: Detect changed paths
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      helm: ${{ steps.filter.outputs.helm }}
+      docker: ${{ steps.filter.outputs.docker }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "helm=true" >> "$GITHUB_OUTPUT"
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          files="$(git diff --name-only "$base" "$head" || true)"
+
+          run_go=false
+          run_helm=false
+          run_docker=false
+
+          while IFS= read -r f; do
+            [[ -z "$f" ]] && continue
+            case "$f" in
+              .github/workflows/ci.yml|scripts/*)
+                run_go=true
+                run_helm=true
+                run_docker=true
+                ;;
+              go.mod|go.sum|*.go|pkg/*|cmd/*)
+                run_go=true
+                run_docker=true
+                ;;
+              Dockerfile)
+                run_docker=true
+                ;;
+              deploy/charts/*)
+                run_helm=true
+                ;;
+            esac
+          done <<< "$files"
+
+          echo "go=${run_go}" >> "$GITHUB_OUTPUT"
+          echo "helm=${run_helm}" >> "$GITHUB_OUTPUT"
+          echo "docker=${run_docker}" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Go vet, test, build & invariants
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
@@ -37,18 +103,21 @@ jobs:
 
   helm:
     name: Helm lint & template
+    needs: changes
+    if: needs.changes.outputs.helm == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
 
       - name: Lint Helm chart (defaults)
         run: helm lint deploy/charts/t3-ha
 
-      - name: Template Helm chart (defaults)
+      - name: Template Helm chart (defaults - 2 replicas shared PVC)
         run: helm template t3-ha deploy/charts/t3-ha >/dev/null
 
       - name: Lint Helm chart (with custom StorageClass and pre-upgrade snapshot hook)
@@ -58,10 +127,44 @@ jobs:
           --set snapshot.enabled=true
           --set snapshot.volumeSnapshotClassName=csi-standard
 
-      - name: Template Helm chart (with pre-upgrade snapshot hook)
+      - name: Template Helm chart (with pre-upgrade snapshot hook and perReplica mode)
         run: >
           helm template t3-ha deploy/charts/t3-ha
+          --set persistence.mode=perReplica
+          --set 'persistence.accessModes[0]=ReadWriteOnce'
           --set persistence.storageClassName=standard
           --set snapshot.enabled=true
           --set snapshot.volumeSnapshotClassName=csi-standard
           >/dev/null
+
+  docker:
+    name: Docker image build
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build container image
+        run: docker build --pull -t t3-ha:ci .
+
+  ci-gate:
+    name: CI Gate
+    needs: [changes, test, helm, docker]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate required job results
+        shell: bash
+        run: |
+          set -euo pipefail
+          for res in "${{ needs.changes.result }}" "${{ needs.test.result }}" "${{ needs.helm.result }}" "${{ needs.docker.result }}"; do
+            if [[ "$res" != "success" && "$res" != "skipped" ]]; then
+              echo "CI gate failed: job result was $res" >&2
+              exit 1
+            fi
+          done
+          echo "All required CI checks passed."
