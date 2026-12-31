@@ -1,0 +1,161 @@
+nameOverride: ""
+fullnameOverride: ""
+
+# Least-privilege ServiceAccounts per component.
+# If create is false for writer or snapshot, an explicit name MUST be supplied;
+# the chart never binds RBAC roles to the namespace "default" ServiceAccount.
+serviceAccount:
+  writer:
+    create: true
+    name: ""
+    annotations: {}
+  wsRelay:
+    create: true
+    name: ""
+    annotations: {}
+  snapshot:
+    create: true
+    name: ""
+    annotations: {}
+
+# Control-plane image containing t3-ha-supervisor, ws-relay, and t3-ha-snapshot.
+image:
+  repository: ghcr.io/ergondev/t3-ha
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+# Managed writer application executed under t3-ha-supervisor.
+# Supply an image that bundles both your writer binary and /usr/local/bin/t3-ha-supervisor
+# (or override app.image + app.command to match your container build).
+app:
+  image:
+    repository: ""
+    tag: ""
+    pullPolicy: ""
+  command:
+    - /usr/local/bin/t3-server
+  args: []
+  port: 3773
+  env: []
+
+# Lease timing invariant (enforced by t3-ha-supervisor):
+#   renewInterval < renewDeadline
+#   renewDeadline + stopGracePeriod < leaseDuration
+supervisor:
+  leaseName: ""
+  leaseDuration: 15s
+  renewDeadline: 8s
+  renewInterval: 2s
+  retryPeriod: 2s
+  stopGracePeriod: 5s
+  probePort: 8081
+  # Optional HTTP readiness URL on the managed child process (e.g. http://127.0.0.1:3773/healthz).
+  appReadyUrl: ""
+
+statefulset:
+  # Active + standby replicas. With persistence.mode=shared, both pods mount the
+  # shared PVC in parallel while t3-ha-supervisor enforces single-writer Lease fencing.
+  replicas: 2
+  podManagementPolicy: Parallel
+  terminationGracePeriodSeconds: 30
+  resources: {}
+  podSecurityContext:
+    fsGroup: 65532
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false
+    capabilities:
+      drop:
+        - ALL
+
+persistence:
+  enabled: true
+  # "shared" mounts one shared PVC across all writer replicas (for active/standby HA
+  # guarded by the Lease supervisor). "perReplica" creates StatefulSet volumeClaimTemplates.
+  mode: shared
+  # Existing PVC name to reuse when mode=shared. If empty, the chart creates one PVC.
+  existingClaim: ""
+  # Empty string uses the cluster default StorageClass.
+  storageClassName: ""
+  # Default ReadWriteMany for shared mode; use ReadWriteOnce when mode=perReplica.
+  accessModes:
+    - ReadWriteMany
+  size: 10Gi
+  mountPath: /data
+
+wsRelay:
+  enabled: true
+  replicas: 2
+  listenPort: 8080
+  probePort: 8081
+  # Admin listener (/status and POST /switch) is bound to loopback by default and is
+  # never exposed on the Kubernetes Service. Use kubectl port-forward or set a non-loopback
+  # bind address together with adminTokenSecret.
+  adminBindAddress: 127.0.0.1
+  adminPort: 8082
+  adminTokenSecret:
+    name: ""
+    key: token
+  initialActive: blue
+  # Defaults to distinct StatefulSet pod DNS endpoints (<fullname>-0 and <fullname>-1)
+  # when left empty. Override with distinct blue/green Service URLs for blue-green deploys.
+  blueUrl: ""
+  greenUrl: ""
+  # Optional separate probe URLs for supervisor /leaderz checks. Default to the StatefulSet
+  # pod probe port (<supervisor.probePort>) when blueUrl/greenUrl are left empty.
+  blueProbeUrl: ""
+  greenProbeUrl: ""
+  readyPath: /readyz
+  # Automatically probe /leaderz on blue and green and follow the active Lease holder.
+  autoFailover: true
+  leaderProbePath: /leaderz
+  failoverInterval: 1s
+  failoverRetryTimeout: 15s
+  probeTimeout: 3s
+  drainTimeout: 15s
+  shutdownDelay: 2s
+  shutdownTimeout: 18s
+  terminationGracePeriodSeconds: 30
+  resources: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  service:
+    type: ClusterIP
+    port: 8080
+
+snapshot:
+  # Optional Helm pre-upgrade hook Job creating a standard CSI VolumeSnapshot.
+  enabled: false
+  # Empty string uses the cluster default VolumeSnapshotClass.
+  volumeSnapshotClassName: ""
+  pvcName: ""
+  keep: 3
+  timeout: 5m
+  pollInterval: 2s
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL

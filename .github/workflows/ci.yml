@@ -1,0 +1,206 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      docker: ${{ steps.filter.outputs.docker }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          base="${{ github.event.pull_request.base.sha }}"
+          head="${{ github.event.pull_request.head.sha }}"
+          files="$(git diff --name-only "$base" "$head")"
+
+          run_go=false
+          run_docker=false
+
+          while IFS= read -r f; do
+            [[ -z "$f" ]] && continue
+            case "$f" in
+              .github/workflows/ci.yml|scripts/*)
+                run_go=true
+                run_docker=true
+                ;;
+              go.mod|go.sum|*.go|pkg/*|cmd/*)
+                run_go=true
+                run_docker=true
+                ;;
+              Dockerfile)
+                run_docker=true
+                ;;
+            esac
+          done <<< "$files"
+
+          echo "go=${run_go}" >> "$GITHUB_OUTPUT"
+          echo "docker=${run_docker}" >> "$GITHUB_OUTPUT"
+
+  invariants:
+    name: Storage abstraction invariant
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify storage-backend abstraction invariant
+        run: ./scripts/check-storage-abstraction.sh
+
+  test:
+    name: Go vet, test & build
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.mod
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race -count=1 -v ./...
+
+      - name: go build
+        run: go build -o /dev/null ./cmd/...
+
+  helm:
+    name: Helm lint & template
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.mod
+
+      - name: Lint Helm chart (defaults)
+        run: helm lint deploy/charts/t3-ha
+
+      - name: Template Helm chart (defaults - 2 replicas shared PVC)
+        run: helm template t3-ha deploy/charts/t3-ha >/dev/null
+
+      - name: Lint Helm chart (with custom StorageClass and pre-upgrade snapshot hook)
+        run: >
+          helm lint deploy/charts/t3-ha
+          --set persistence.storageClassName=standard
+          --set snapshot.enabled=true
+          --set snapshot.volumeSnapshotClassName=csi-standard
+
+      - name: Template Helm chart (with pre-upgrade snapshot hook and single-replica perReplica mode)
+        run: >
+          helm template t3-ha deploy/charts/t3-ha
+          --set statefulset.replicas=1
+          --set persistence.mode=perReplica
+          --set 'persistence.accessModes[0]=ReadWriteOnce'
+          --set persistence.storageClassName=standard
+          --set snapshot.enabled=true
+          --set snapshot.volumeSnapshotClassName=csi-standard
+          >/dev/null
+
+      - name: Verify perReplica with replicas > 1 fails closed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if helm template t3-ha deploy/charts/t3-ha --set persistence.mode=perReplica --set statefulset.replicas=2 >/dev/null 2>&1; then
+            echo "ERROR: expected helm template to fail for perReplica with replicas=2" >&2
+            exit 1
+          fi
+
+      - name: Run Helm chart invariant tests
+        run: go test -race -count=1 -v -run TestHelm .
+
+  docker:
+    name: Container image build (Buildx)
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build container image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: false
+          load: false
+          tags: t3-ha:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  ci-gate:
+    name: CI Gate
+    needs: [changes, invariants, test, helm, docker]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate required job results
+        shell: bash
+        run: |
+          set -euo pipefail
+          for res in "${{ needs.invariants.result }}" "${{ needs.helm.result }}"; do
+            if [[ "$res" != "success" ]]; then
+              echo "CI gate failed: mandatory job result was $res" >&2
+              exit 1
+            fi
+          done
+          for res in "${{ needs.changes.result }}" "${{ needs.test.result }}" "${{ needs.docker.result }}"; do
+            if [[ "$res" != "success" && "$res" != "skipped" ]]; then
+              echo "CI gate failed: job result was $res" >&2
+              exit 1
+            fi
+          done
+          echo "All required CI checks passed."

@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "t3-ha.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "t3-ha.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "t3-ha.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: writer
+  ports:
+    - name: app
+      port: {{ .Values.app.port }}
+      targetPort: app
+    - name: probe
+      port: {{ .Values.supervisor.probePort }}
+      targetPort: probe
+{{- if .Values.wsRelay.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "t3-ha.fullname" . }}-ws-relay
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "t3-ha.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ws-relay
+spec:
+  type: {{ .Values.wsRelay.service.type }}
+  selector:
+    {{- include "t3-ha.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: ws-relay
+  ports:
+    - name: http
+      port: {{ .Values.wsRelay.service.port }}
+      targetPort: http
+{{- end }}
