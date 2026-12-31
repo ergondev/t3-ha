@@ -245,6 +245,47 @@ func TestRenderRollbackPVCManifestRestoreSizeAndSafeSerialization(t *testing.T) 
 	if _, exists := injSpec["injectedKey"]; exists {
 		t.Fatal("YAML/JSON injection succeeded: injectedKey appeared in spec")
 	}
+
+	// Verify default AccessMode is ReadWriteMany (matching chart default).
+	modes := injSpec["accessModes"].([]any)
+	if len(modes) != 1 || modes[0] != "ReadWriteMany" {
+		t.Fatalf("default accessModes = %v, want [ReadWriteMany]", modes)
+	}
+}
+
+func TestLongPVCLabelValueIsHashTruncatedAndValid(t *testing.T) {
+	longPVC := "data-very-long-production-tenant-workspace-statefulset-pvc-name-exceeding-63-chars-0"
+	if len(longPVC) <= 63 {
+		t.Fatalf("test fixture must exceed 63 chars, got %d", len(longPVC))
+	}
+
+	fake := newFakeSnapshotClient()
+	mgr, err := NewManager(fake)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	snap, err := mgr.CreatePreUpgrade(context.Background(), CreateOptions{
+		Namespace: "t3",
+		PVCName:   longPVC,
+	})
+	if err != nil {
+		t.Fatalf("CreatePreUpgrade: %v", err)
+	}
+
+	lbl := snap.Metadata.Labels[LabelPVC]
+	if len(lbl) > 63 {
+		t.Fatalf("label value %q exceeds 63 chars (%d)", lbl, len(lbl))
+	}
+	if !isValidK8sLabelValue(lbl) {
+		t.Fatalf("label value %q is not a valid K8s label value", lbl)
+	}
+
+	// Distinct long PVCs with shared 60-char prefix must produce distinct label values.
+	otherPVC := "data-very-long-production-tenant-workspace-statefulset-pvc-name-exceeding-63-chars-1"
+	if formatLabelValue(longPVC) == formatLabelValue(otherPVC) {
+		t.Fatalf("distinct long PVC labels collided: %q", lbl)
+	}
 }
 
 func TestK8sSnapshotClientWireProtocol(t *testing.T) {

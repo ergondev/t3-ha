@@ -184,11 +184,11 @@ func (m *Manager) CreatePreUpgrade(ctx context.Context, opts CreateOptions) (*Vo
 	}
 	labels := map[string]string{
 		LabelManagedBy: "t3-ha",
-		LabelPVC:       opts.PVCName,
+		LabelPVC:       formatLabelValue(opts.PVCName),
 		LabelPurpose:   PurposePreUp,
 	}
 	for k, v := range opts.ExtraLabels {
-		labels[k] = v
+		labels[k] = formatLabelValue(v)
 	}
 
 	pvc := opts.PVCName
@@ -252,7 +252,7 @@ func (m *Manager) PruneOld(ctx context.Context, namespace, pvcName string, keep 
 	if keep < 1 {
 		return nil, errors.New("snapshot: keep must be >= 1")
 	}
-	selector := fmt.Sprintf("%s=%s,%s=%s", LabelPVC, pvcName, LabelPurpose, PurposePreUp)
+	selector := fmt.Sprintf("%s=%s,%s=%s", LabelPVC, formatLabelValue(pvcName), LabelPurpose, PurposePreUp)
 	list, err := m.client.List(ctx, namespace, selector)
 	if err != nil {
 		return nil, err
@@ -342,7 +342,7 @@ func RenderRollbackPVCManifest(opts RollbackPVCOptions) (string, error) {
 		return "", errors.New("snapshot: SnapshotName is required")
 	}
 	if opts.AccessMode == "" {
-		opts.AccessMode = "ReadWriteOnce"
+		opts.AccessMode = "ReadWriteMany"
 	}
 	storageSize := opts.Size
 	if storageSize == "" {
@@ -419,4 +419,56 @@ func sanitizeDNSLabel(raw string) string {
 		}
 	}
 	return strings.Trim(b.String(), "-")
+}
+
+// formatLabelValue ensures a Kubernetes label value is valid (<= 63 chars,
+// alphanumeric start/end, only [A-Za-z0-9._-]). Valid values <= 63 chars are
+// returned unchanged; longer or invalid values are deterministically hash-truncated.
+func formatLabelValue(raw string) string {
+	if isValidK8sLabelValue(raw) {
+		return raw
+	}
+	sum := sha256.Sum256([]byte(raw))
+	hashHex := hex.EncodeToString(sum[:4]) // 8 hex chars
+	suffix := "-" + hashHex                // 9 chars
+	maxPrefix := 63 - len(suffix)
+
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	prefix := strings.TrimFunc(b.String(), isNotAlnum)
+	if len(prefix) > maxPrefix {
+		prefix = strings.TrimRightFunc(prefix[:maxPrefix], isNotAlnum)
+	}
+	if prefix == "" {
+		prefix = "val"
+	}
+	return prefix + suffix
+}
+
+func isNotAlnum(r rune) bool {
+	return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
+}
+
+func isValidK8sLabelValue(v string) bool {
+	if len(v) == 0 {
+		return true
+	}
+	if len(v) > 63 {
+		return false
+	}
+	if isNotAlnum(rune(v[0])) || isNotAlnum(rune(v[len(v)-1])) {
+		return false
+	}
+	for _, r := range v {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.') {
+			return false
+		}
+	}
+	return true
 }

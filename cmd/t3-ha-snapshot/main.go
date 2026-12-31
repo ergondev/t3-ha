@@ -30,7 +30,9 @@ func main() {
 	pollInterval := fs.Duration("poll-interval", 2*time.Second, "Poll interval waiting for snapshot readyToUse")
 	storageClass := fs.String("storage-class", "", "StorageClassName for rollback PVC manifest")
 	targetPVC := fs.String("target-pvc", "", "Target PVC name for rollback manifest")
-	size := fs.String("size", "", "Requested storage size for rollback PVC manifest (defaults to snapshot status.restoreSize or 10Gi)")
+	accessMode := fs.String("access-mode", "ReadWriteMany", "AccessMode for rollback PVC manifest (default ReadWriteMany)")
+	size := fs.String("size", "", "Requested storage size for rollback PVC manifest")
+	restoreSize := fs.String("restore-size", "", "Explicit restore size for rollback PVC manifest (skips cluster VolumeSnapshot lookup)")
 	_ = fs.Parse(os.Args[2:])
 
 	if *namespace == "" {
@@ -47,17 +49,33 @@ func main() {
 			TargetPVCName:    *targetPVC,
 			SnapshotName:     *snapshotName,
 			StorageClassName: *storageClass,
+			AccessMode:       *accessMode,
 			Size:             *size,
+			RestoreSize:      *restoreSize,
 		}
-		if opts.Size == "" && *snapshotName != "" {
-			if kc, err := k8sclient.NewInCluster(); err == nil {
-				sc := snapshot.NewK8sSnapshotClient(kc)
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				if snap, err := sc.Get(ctx, *namespace, *snapshotName); err == nil && snap.Status != nil && snap.Status.RestoreSize != "" {
-					opts.RestoreSize = snap.Status.RestoreSize
-				}
-				cancel()
+		if opts.Size == "" && opts.RestoreSize == "" {
+			if *snapshotName == "" {
+				logger.Error("snapshot-name is required to look up restoreSize (or pass --restore-size / --size explicitly)")
+				os.Exit(1)
 			}
+			kc, err := k8sclient.NewInCluster()
+			if err != nil {
+				logger.Error("failed to initialize Kubernetes client for restoreSize lookup; pass --restore-size explicitly to render offline", "err", err)
+				os.Exit(1)
+			}
+			sc := snapshot.NewK8sSnapshotClient(kc)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			snap, err := sc.Get(ctx, *namespace, *snapshotName)
+			cancel()
+			if err != nil {
+				logger.Error("failed to fetch VolumeSnapshot for restoreSize lookup; pass --restore-size explicitly to override", "snapshot", *snapshotName, "err", err)
+				os.Exit(1)
+			}
+			if snap.Status == nil || snap.Status.RestoreSize == "" {
+				logger.Error("VolumeSnapshot status.restoreSize is empty; pass --restore-size explicitly to override", "snapshot", *snapshotName)
+				os.Exit(1)
+			}
+			opts.RestoreSize = snap.Status.RestoreSize
 		}
 		manifest, err := snapshot.RenderRollbackPVCManifest(opts)
 		if err != nil {
