@@ -76,16 +76,20 @@ func (c *Config) Validate() error {
 	if c.LeaseDuration <= 0 {
 		c.LeaseDuration = 15 * time.Second
 	}
+	if c.LeaseDuration < time.Second {
+		return fmt.Errorf("supervisor: LeaseDuration (%v) must be >= 1s", c.LeaseDuration)
+	}
+	publishedLeaseDuration := time.Duration(leaseDurationSeconds(c.LeaseDuration)) * time.Second
 	if c.StopGracePeriod <= 0 {
-		c.StopGracePeriod = c.LeaseDuration / 3
+		c.StopGracePeriod = publishedLeaseDuration / 3
 		if c.StopGracePeriod < 10*time.Millisecond {
 			c.StopGracePeriod = 10 * time.Millisecond
 		}
 	}
 	if c.RenewDeadline <= 0 {
-		c.RenewDeadline = c.LeaseDuration / 2
-		if c.RenewDeadline+c.StopGracePeriod >= c.LeaseDuration {
-			c.RenewDeadline = c.LeaseDuration - c.StopGracePeriod - (c.LeaseDuration / 10)
+		c.RenewDeadline = publishedLeaseDuration / 2
+		if c.RenewDeadline+c.StopGracePeriod >= publishedLeaseDuration {
+			c.RenewDeadline = publishedLeaseDuration - c.StopGracePeriod - (publishedLeaseDuration / 10)
 		}
 	}
 	if c.RenewInterval <= 0 {
@@ -103,9 +107,9 @@ func (c *Config) Validate() error {
 	if c.RenewInterval <= 0 || c.RenewInterval >= c.RenewDeadline {
 		return fmt.Errorf("supervisor: RenewInterval (%v) must be > 0 and < RenewDeadline (%v)", c.RenewInterval, c.RenewDeadline)
 	}
-	if c.RenewDeadline+c.StopGracePeriod >= c.LeaseDuration {
-		return fmt.Errorf("supervisor: RenewDeadline (%v) + StopGracePeriod (%v) must be strictly less than LeaseDuration (%v)",
-			c.RenewDeadline, c.StopGracePeriod, c.LeaseDuration)
+	if c.RenewDeadline+c.StopGracePeriod >= publishedLeaseDuration {
+		return fmt.Errorf("supervisor: RenewDeadline (%v) + StopGracePeriod (%v) must be strictly less than published LeaseDuration (%v)",
+			c.RenewDeadline, c.StopGracePeriod, publishedLeaseDuration)
 	}
 	if c.ProbeAddr == "" {
 		c.ProbeAddr = ":8081"
@@ -153,6 +157,8 @@ type Supervisor struct {
 	hasObserved bool
 	obsRecord   observedRecord
 	obsAt       time.Time
+
+	killPGFn func(pgid int) bool
 }
 
 // New creates a Supervisor with a per-instance unique holder identity.
@@ -189,9 +195,21 @@ func (s *Supervisor) HolderIdentity() string {
 	return s.holderIdentity
 }
 
-// Ready reports whether the supervisor currently holds the Lease and the managed
-// application is ready to serve traffic.
+// Ready reports whether the supervisor pod is healthy and ready for Kubernetes
+// StatefulSet rollouts: true when healthy standby (StateAcquiring) or active
+// leader with the managed application ready, and false while starting, draining,
+// or stopped.
 func (s *Supervisor) Ready() bool {
+	st := s.State()
+	if st == StateAcquiring {
+		return true
+	}
+	return st == StateLeading && s.leading.Load() && s.appReady.Load()
+}
+
+// LeaderReady reports whether this supervisor currently holds the Lease AND the
+// managed application is ready to serve traffic (backed by /leaderz).
+func (s *Supervisor) LeaderReady() bool {
 	return s.leading.Load() && s.appReady.Load()
 }
 
@@ -236,7 +254,7 @@ func (s *Supervisor) getObservedLease() *Lease {
 	return &copyLease
 }
 
-// Handler returns the HTTP probe handler exposing /healthz and /readyz.
+// Handler returns the HTTP probe handler exposing /healthz, /readyz, and /leaderz.
 func (s *Supervisor) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -254,6 +272,7 @@ func (s *Supervisor) Handler() http.Handler {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": "ready",
 				"state":  s.State(),
+				"leader": s.LeaderReady(),
 				"holder": s.holderIdentity,
 			})
 			return
@@ -261,6 +280,24 @@ func (s *Supervisor) Handler() http.Handler {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status": "not_ready",
+			"state":  s.State(),
+			"leader": false,
+		})
+	})
+	mux.HandleFunc("GET /leaderz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if s.LeaderReady() {
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "leader",
+				"state":  s.State(),
+				"holder": s.holderIdentity,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "not_leader",
 			"state":  s.State(),
 		})
 	})
@@ -338,8 +375,11 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		s.leading.Store(false)
 		s.appReady.Store(false)
 		s.setState(StateDraining)
-		s.terminateChild(cmd, childDone, s.cfg.StopGracePeriod)
-		s.releaseLease()
+		if s.terminateChild(cmd, childDone, s.cfg.StopGracePeriod) {
+			s.releaseLease()
+		} else {
+			s.cfg.Logger.Error("process group not confirmed empty after shutdown; leaving lease to expire naturally", "pgid", cmd.Process.Pid)
+		}
 		return nil
 	}
 
@@ -349,15 +389,16 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		s.leading.Store(false)
 		s.appReady.Store(false)
 		s.setState(StateDraining)
-		// Bound grace period so SIGKILL always completes strictly before Lease expiry.
+		// Bound grace period so SIGKILL always completes strictly before published Lease expiry.
+		publishedDur := time.Duration(leaseDurationSeconds(s.cfg.LeaseDuration)) * time.Second
 		grace := s.cfg.StopGracePeriod
-		remaining := lastRenewed.Add(s.cfg.LeaseDuration).Sub(s.cfg.Now())
+		remaining := lastRenewed.Add(publishedDur).Sub(s.cfg.Now())
 		if remaining <= 0 {
 			grace = 0
 		} else if grace > remaining {
 			grace = remaining
 		}
-		s.terminateChild(cmd, childDone, grace)
+		_ = s.terminateChild(cmd, childDone, grace)
 		return fmt.Errorf("%w: %v", ErrLeaseLost, reason)
 	}
 
@@ -384,8 +425,11 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			s.leading.Store(false)
 			s.appReady.Store(false)
 			s.setState(StateDraining)
-			s.killProcessGroup(cmd.Process.Pid)
-			s.releaseLease()
+			if s.killPG(cmd.Process.Pid) {
+				s.releaseLease()
+			} else {
+				s.cfg.Logger.Error("process group not confirmed empty after child exit; leaving lease to expire naturally", "pgid", cmd.Process.Pid)
+			}
 			if err != nil {
 				return fmt.Errorf("supervisor: child exited unexpectedly: %w", err)
 			}
@@ -398,8 +442,11 @@ func (s *Supervisor) Run(ctx context.Context) error {
 				s.leading.Store(false)
 				s.appReady.Store(false)
 				s.setState(StateDraining)
-				s.killProcessGroup(cmd.Process.Pid)
-				s.releaseLease()
+				if s.killPG(cmd.Process.Pid) {
+					s.releaseLease()
+				} else {
+					s.cfg.Logger.Error("process group not confirmed empty after child exit; leaving lease to expire naturally", "pgid", cmd.Process.Pid)
+				}
 				if childErr != nil {
 					return fmt.Errorf("supervisor: child exited unexpectedly: %w", childErr)
 				}
@@ -537,11 +584,13 @@ func (s *Supervisor) acquireLoop(ctx context.Context) (time.Time, error) {
 }
 
 func (s *Supervisor) tryAcquire(ctx context.Context) (bool, error) {
-	now := s.cfg.Now()
-	nowStr := formatMicroTime(now.UTC())
 	durSec := leaseDurationSeconds(s.cfg.LeaseDuration)
 
 	existing, err := s.lease.Get(ctx, s.cfg.Namespace, s.cfg.LeaseName)
+	// Read the local monotonic clock strictly AFTER Get returns so a slow API
+	// server response can never backdate the observation timestamp.
+	now := s.cfg.Now()
+	nowStr := formatMicroTime(now.UTC())
 	if err != nil {
 		if !errors.Is(err, k8sclient.ErrNotFound) {
 			return false, err
@@ -709,9 +758,9 @@ func (s *Supervisor) releaseLease() {
 	s.cfg.Logger.Info("released lease cleanly", "namespace", s.cfg.Namespace, "lease", s.cfg.LeaseName)
 }
 
-func (s *Supervisor) terminateChild(cmd *exec.Cmd, childDone <-chan error, grace time.Duration) {
+func (s *Supervisor) terminateChild(cmd *exec.Cmd, childDone <-chan error, grace time.Duration) bool {
 	if cmd == nil || cmd.Process == nil {
-		return
+		return true
 	}
 	pgid := cmd.Process.Pid
 	_ = syscall.Kill(-pgid, syscall.SIGTERM)
@@ -720,8 +769,7 @@ func (s *Supervisor) terminateChild(cmd *exec.Cmd, childDone <-chan error, grace
 		s.cfg.Logger.Warn("zero grace period remaining; sending SIGKILL immediately", "pgid", pgid)
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		<-childDone
-		s.killProcessGroup(pgid)
-		return
+		return s.killPG(pgid)
 	}
 
 	timer := time.NewTimer(grace)
@@ -735,24 +783,71 @@ func (s *Supervisor) terminateChild(cmd *exec.Cmd, childDone <-chan error, grace
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		<-childDone
 	}
-	// Always SIGKILL the entire process group and verify no descendants remain
-	// before releasing the Lease.
-	s.killProcessGroup(pgid)
+	// Always SIGKILL the entire process group, reap orphaned descendants, and
+	// verify no processes remain before callers may release the Lease.
+	return s.killPG(pgid)
 }
 
-func (s *Supervisor) killProcessGroup(pgid int) {
+func (s *Supervisor) killPG(pgid int) bool {
+	if s.killPGFn != nil {
+		return s.killPGFn(pgid)
+	}
+	return s.killProcessGroup(pgid)
+}
+
+// killProcessGroup sends SIGKILL to the entire process group, reaps reparented
+// zombie descendants (critical when running as PID 1 or subreaper), and returns
+// true only when syscall.Kill(-pgid, 0) confirms ESRCH (group is empty).
+func (s *Supervisor) killProcessGroup(pgid int) bool {
 	if pgid <= 0 {
-		return
+		return true
 	}
 	_ = syscall.Kill(-pgid, syscall.SIGKILL)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
+		reapProcessGroup(pgid)
+		if os.Getpid() == 1 {
+			reapOrphans()
+		}
 		err := syscall.Kill(-pgid, 0)
 		if errors.Is(err, syscall.ESRCH) {
-			return
+			return true
 		}
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		time.Sleep(5 * time.Millisecond)
+	}
+	reapProcessGroup(pgid)
+	if os.Getpid() == 1 {
+		reapOrphans()
+	}
+	return errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH)
+}
+
+func reapProcessGroup(pgid int) {
+	for {
+		var ws syscall.WaitStatus
+		pid, err := syscall.Wait4(-pgid, &ws, syscall.WNOHANG, nil)
+		if pid > 0 {
+			continue
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		return
+	}
+}
+
+func reapOrphans() {
+	for {
+		var ws syscall.WaitStatus
+		pid, err := syscall.Wait4(-1, &ws, syscall.WNOHANG, nil)
+		if pid > 0 {
+			continue
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		return
 	}
 }
 

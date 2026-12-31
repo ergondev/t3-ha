@@ -6,9 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -130,11 +133,11 @@ func (c *cutLeaseClient) Update(ctx context.Context, lease *Lease) (*Lease, erro
 	return c.LeaseClient.Update(ctx, lease)
 }
 
-func waitForReady(t *testing.T, addr string, want int, timeout time.Duration) {
+func waitForEndpoint(t *testing.T, addr, path string, want int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get("http://" + addr + "/readyz")
+		resp, err := http.Get("http://" + addr + path)
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == want {
@@ -143,7 +146,12 @@ func waitForReady(t *testing.T, addr string, want int, timeout time.Duration) {
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for /readyz status %d on %s", want, addr)
+	t.Fatalf("timed out waiting for %s status %d on %s", path, want, addr)
+}
+
+func waitForReady(t *testing.T, addr string, want int, timeout time.Duration) {
+	t.Helper()
+	waitForEndpoint(t, addr, "/leaderz", want, timeout)
 }
 
 func pidAliveFromFile(path string) bool {
@@ -326,7 +334,7 @@ func TestSupervisorAPIPartitionFencesStrictlyBeforeExpiry(t *testing.T) {
 	doneA := make(chan error, 1)
 	go func() { doneA <- supA.Run(ctxA) }()
 
-	if !waitUntil(2*time.Second, func() bool { return supA.Ready() && pidAliveFromFile(pidA) }) {
+	if !waitUntil(2*time.Second, func() bool { return supA.LeaderReady() && pidAliveFromFile(pidA) }) {
 		t.Fatal("supervisor A did not become ready")
 	}
 
@@ -362,7 +370,7 @@ func TestSupervisorAPIPartitionFencesStrictlyBeforeExpiry(t *testing.T) {
 			overlap = true
 			break
 		}
-		if supB.Ready() && !pidAliveFromFile(pidA) {
+		if supB.LeaderReady() && !pidAliveFromFile(pidA) {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -371,7 +379,7 @@ func TestSupervisorAPIPartitionFencesStrictlyBeforeExpiry(t *testing.T) {
 	if overlap {
 		t.Fatal("split-brain detected: both writer A and writer B were alive concurrently")
 	}
-	if !supB.Ready() {
+	if !supB.LeaderReady() {
 		t.Fatal("expected standby B to acquire lease after A fenced and lease expired")
 	}
 
@@ -407,7 +415,7 @@ func TestSupervisorUniqueHolderIdentityPreventsReusedPodSplitBrain(t *testing.T)
 
 	a, ca, da := mk()
 	defer func() { ca(); <-da }()
-	if !waitUntil(2*time.Second, a.Ready) {
+	if !waitUntil(2*time.Second, a.LeaderReady) {
 		t.Fatal("supervisor A did not acquire lease")
 	}
 
@@ -419,10 +427,10 @@ func TestSupervisorUniqueHolderIdentityPreventsReusedPodSplitBrain(t *testing.T)
 	}
 
 	time.Sleep(500 * time.Millisecond)
-	if !a.Ready() {
+	if !a.LeaderReady() {
 		t.Fatal("expected A to remain leader")
 	}
-	if b.Ready() {
+	if b.LeaderReady() {
 		t.Fatal("expected B with same base pod name NOT to steal leadership")
 	}
 }
@@ -449,7 +457,7 @@ func TestSupervisorClockSkewDoesNotStealLiveLease(t *testing.T) {
 	go func() { doneA <- supA.Run(ctxA) }()
 	defer func() { cancelA(); <-doneA }()
 
-	if !waitUntil(2*time.Second, supA.Ready) {
+	if !waitUntil(2*time.Second, supA.LeaderReady) {
 		t.Fatal("supervisor A did not become ready")
 	}
 
@@ -475,7 +483,7 @@ func TestSupervisorClockSkewDoesNotStealLiveLease(t *testing.T) {
 	go func() { doneB <- supB.Run(ctxB) }()
 	defer func() { cancelB(); <-doneB }()
 
-	if waitUntil(600*time.Millisecond, func() bool { return supA.Ready() && supB.Ready() }) {
+	if waitUntil(600*time.Millisecond, func() bool { return supA.LeaderReady() && supB.LeaderReady() }) {
 		t.Fatal("clock-skewed standby B stole a live lease from A")
 	}
 
@@ -516,7 +524,7 @@ func TestSupervisorKillsGrandchildProcessGroupBeforeLeaseRelease(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- sup.Run(ctx) }()
 
-	if !waitUntil(2*time.Second, func() bool { return sup.Ready() && pidAliveFromFile(grandPIDFile) }) {
+	if !waitUntil(2*time.Second, func() bool { return sup.LeaderReady() && pidAliveFromFile(grandPIDFile) }) {
 		t.Fatal("child and grandchild did not start")
 	}
 
@@ -801,5 +809,235 @@ func TestK8sLeaseClientWireProtocol(t *testing.T) {
 	}
 	if seenMethod != http.MethodDelete {
 		t.Errorf("Delete method = %s", seenMethod)
+	}
+}
+
+type slowGetLeaseClient struct {
+	LeaseClient
+	onGet func() *Lease
+}
+
+func (s *slowGetLeaseClient) Get(context.Context, string, string) (*Lease, error) {
+	return s.onGet(), nil
+}
+func (s *slowGetLeaseClient) Update(_ context.Context, l *Lease) (*Lease, error) {
+	return l, nil
+}
+
+// Regression test from probe 1: a slow Get returning after the holder renewed must
+// never backdate obsAt to before Get returned (which caused a split-brain window).
+func TestSupervisorObsAtReadAfterSlowGet(t *testing.T) {
+	base := time.Now()
+	clk := base
+	first := true
+	h := "other"
+	rt := formatMicroTime(base.Add(9900 * time.Millisecond))
+	c := &slowGetLeaseClient{onGet: func() *Lease {
+		if first {
+			first = false
+			clk = base.Add(10 * time.Second)
+		}
+		return &Lease{Spec: LeaseSpec{
+			HolderIdentity:       &h,
+			RenewTime:            &rt,
+			LeaseDurationSeconds: int32Ptr(15),
+			LeaseTransitions:     int32Ptr(0),
+		}}
+	}}
+	s, err := New(Config{
+		Namespace:       "n",
+		LeaseName:       "l",
+		HolderIdentity:  "me",
+		Command:         []string{"true"},
+		LeaseDuration:   15 * time.Second,
+		RenewDeadline:   8 * time.Second,
+		StopGracePeriod: 5 * time.Second,
+		RenewInterval:   2 * time.Second,
+		Now:             func() time.Time { return clk },
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		ok, _ := s.tryAcquire(context.Background())
+		if ok {
+			at := clk.Sub(base)
+			if at < 22900*time.Millisecond {
+				t.Fatalf("split-brain window: standby acquired at T0+%v; holder renewed T0+9.9s (live until T0+22.9s)", at)
+			}
+			return
+		}
+		clk = clk.Add(2 * time.Second)
+	}
+	t.Fatal("standby never acquired lease after full expiry")
+}
+
+// Regression test for LeaseDuration integer-second truncation in Validate().
+func TestSupervisorDurationTruncationRejected(t *testing.T) {
+	c := Config{
+		Namespace:       "n",
+		LeaseName:       "l",
+		HolderIdentity:  "me",
+		Command:         []string{"true"},
+		LeaseDuration:   15900 * time.Millisecond,
+		RenewDeadline:   10 * time.Second,
+		StopGracePeriod: 5500 * time.Millisecond,
+		RenewInterval:   2 * time.Second,
+	}
+	if err := c.Validate(); err == nil {
+		t.Fatalf("unsafe config accepted: RenewDeadline+StopGracePeriod=%v > published %ds",
+			c.RenewDeadline+c.StopGracePeriod, leaseDurationSeconds(c.LeaseDuration))
+	}
+
+	subSec := Config{
+		Namespace:       "n",
+		LeaseName:       "l",
+		HolderIdentity:  "me",
+		Command:         []string{"true"},
+		LeaseDuration:   500 * time.Millisecond,
+		RenewDeadline:   200 * time.Millisecond,
+		StopGracePeriod: 100 * time.Millisecond,
+		RenewInterval:   50 * time.Millisecond,
+	}
+	if err := subSec.Validate(); err == nil {
+		t.Fatal("expected sub-second LeaseDuration to be rejected")
+	}
+}
+
+// Regression test for finding 3: healthy standby reports /readyz 200 (unblocking
+// StatefulSet rolling updates) and /leaderz 503; leader reports both 200.
+func TestSupervisorStandbyReadyzVsLeaderz(t *testing.T) {
+	fake := newFakeLeaseClient()
+	mk := func(id string) (*Supervisor, context.CancelFunc, chan error) {
+		s, err := New(Config{
+			Namespace:       "default",
+			LeaseName:       "t3-writer",
+			HolderIdentity:  id,
+			LeaseDuration:   4 * time.Second,
+			RenewDeadline:   1500 * time.Millisecond,
+			RenewInterval:   150 * time.Millisecond,
+			RetryPeriod:     50 * time.Millisecond,
+			StopGracePeriod: 400 * time.Millisecond,
+			ProbeAddr:       "127.0.0.1:0",
+			Command:         []string{"sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.05; done"},
+		}, fake)
+		if err != nil {
+			t.Fatalf("New(%s): %v", id, err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- s.Run(ctx) }()
+		return s, cancel, done
+	}
+
+	leader, cancelL, doneL := mk("pod-0")
+	defer func() { cancelL(); <-doneL }()
+	waitUntil(2*time.Second, func() bool { return leader.ProbeAddr() != "" })
+	waitForEndpoint(t, leader.ProbeAddr(), "/leaderz", http.StatusOK, 2*time.Second)
+	waitForEndpoint(t, leader.ProbeAddr(), "/readyz", http.StatusOK, 2*time.Second)
+
+	standby, cancelS, doneS := mk("pod-1")
+	defer func() { cancelS(); <-doneS }()
+	waitUntil(2*time.Second, func() bool { return standby.ProbeAddr() != "" })
+	waitForEndpoint(t, standby.ProbeAddr(), "/readyz", http.StatusOK, 2*time.Second)
+	waitForEndpoint(t, standby.ProbeAddr(), "/leaderz", http.StatusServiceUnavailable, 2*time.Second)
+}
+
+// Regression test for finding 2: callers MUST NOT release the Lease if
+// killProcessGroup cannot confirm ESRCH (process group empty).
+func TestSupervisorDoesNotReleaseLeaseIfProcessGroupNotEmpty(t *testing.T) {
+	fake := newFakeLeaseClient()
+	sup, err := New(Config{
+		Namespace:       "default",
+		LeaseName:       "t3-writer",
+		HolderIdentity:  "pod-0",
+		LeaseDuration:   5 * time.Second,
+		RenewDeadline:   2 * time.Second,
+		RenewInterval:   100 * time.Millisecond,
+		RetryPeriod:     50 * time.Millisecond,
+		StopGracePeriod: 500 * time.Millisecond,
+		ProbeAddr:       "127.0.0.1:0",
+		Command:         []string{"sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.05; done"},
+	}, fake)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sup.killPGFn = func(int) bool { return false }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- sup.Run(ctx) }()
+
+	if !waitUntil(2*time.Second, sup.LeaderReady) {
+		t.Fatal("supervisor did not become leader")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run error: %v", err)
+	}
+
+	lease, err := fake.Get(context.Background(), "default", "t3-writer")
+	if err != nil {
+		t.Fatalf("Get lease: %v", err)
+	}
+	if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != sup.HolderIdentity() {
+		t.Fatalf("lease was released despite unconfirmed process group termination: holder=%v, want %q",
+			lease.Spec.HolderIdentity, sup.HolderIdentity())
+	}
+}
+
+// Regression test from probe 2: under PR_SET_CHILD_SUBREAPER (mirroring PID 1 in a pod),
+// orphaned grandchildren in the child's process group are killed, reaped, confirmed ESRCH,
+// and only then is the Lease released.
+func TestSupervisorSubreaperReapsOrphansBeforeRelease(t *testing.T) {
+	if os.Getenv("T3_HA_SUBREAPER_HELPER") == "1" {
+		const prSetChildSubreaper = 36
+		_, _, errno := syscall.RawSyscall(syscall.SYS_PRCTL, prSetChildSubreaper, 1, 0)
+		if errno != 0 {
+			t.Fatalf("PR_SET_CHILD_SUBREAPER failed: %v", errno)
+		}
+		fake := newFakeLeaseClient()
+		sup, err := New(Config{
+			Namespace:       "default",
+			LeaseName:       "t3-writer",
+			HolderIdentity:  "pod-0",
+			LeaseDuration:   5 * time.Second,
+			RenewDeadline:   2 * time.Second,
+			RenewInterval:   100 * time.Millisecond,
+			RetryPeriod:     50 * time.Millisecond,
+			StopGracePeriod: 300 * time.Millisecond,
+			ProbeAddr:       "127.0.0.1:0",
+			Command:         []string{"/bin/sh", "-c", "sleep 100 & sleep 100 & wait"},
+		}, fake)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- sup.Run(ctx) }()
+		if !waitUntil(2*time.Second, sup.LeaderReady) {
+			t.Fatal("supervisor did not become leader")
+		}
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+		lease, err := fake.Get(context.Background(), "default", "t3-writer")
+		if err != nil {
+			t.Fatalf("Get lease: %v", err)
+		}
+		if lease.Spec.HolderIdentity == nil || *lease.Spec.HolderIdentity != "" {
+			t.Fatalf("expected lease released cleanly after reaping orphans, got holder=%v", lease.Spec.HolderIdentity)
+		}
+		return
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSupervisorSubreaperReapsOrphansBeforeRelease$")
+	cmd.Env = append(os.Environ(), "T3_HA_SUBREAPER_HELPER=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("subreaper subprocess failed: %v\n%s", err, string(out))
 	}
 }

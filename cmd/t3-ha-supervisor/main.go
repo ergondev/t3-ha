@@ -24,7 +24,7 @@ func main() {
 		renewInterval = flag.Duration("renew-interval", 2*time.Second, "Lease renewal interval")
 		retryPeriod   = flag.Duration("retry-period", 2*time.Second, "Lease acquire retry period")
 		stopGrace     = flag.Duration("stop-grace", 5*time.Second, "Grace period between SIGTERM and SIGKILL on child stop")
-		probeAddr     = flag.String("probe-addr", envOrDefault("T3_HA_PROBE_ADDR", ":8081"), "HTTP listen address for /healthz and /readyz")
+		probeAddr     = flag.String("probe-addr", envOrDefault("T3_HA_PROBE_ADDR", ":8081"), "HTTP listen address for /healthz, /readyz, and /leaderz")
 		appReadyURL   = flag.String("app-ready-url", envOrDefault("T3_HA_APP_READY_URL", ""), "Optional HTTP readiness URL on the managed child process")
 	)
 	flag.Parse()
