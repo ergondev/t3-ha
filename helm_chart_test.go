@@ -35,7 +35,7 @@ func TestHelmTemplateHAAndLeastPrivilegeRBAC(t *testing.T) {
 		"--green-probe-url=http://t3-ha-1.t3-ha:8081",
 		"--auto-failover=true",
 		"--leader-probe-path=/leaderz",
-		"--failover-retry-timeout=5s",
+		"--failover-retry-timeout=15s",
 		"runAsNonRoot: true",
 	} {
 		if !strings.Contains(out, want) {

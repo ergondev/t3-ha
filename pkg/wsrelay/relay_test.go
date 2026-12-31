@@ -905,9 +905,9 @@ func TestRelayZeroDowntimeLeaderHandoff(t *testing.T) {
 	// Let steady-state traffic flow to blue briefly.
 	time.Sleep(150 * time.Millisecond)
 
-	// Simulate leader A (blue) stepping down and shutting down cleanly.
-	blueLeader.Store(false)
+	// Simulate leader A (blue) shutting down its child app cleanly before releasing the Lease.
 	blueApp.Close()
+	blueLeader.Store(false)
 	blueProbe.Close()
 
 	// 1.5s handoff gap while standby (green) acquires the Lease and /leaderz flips 200.
@@ -938,5 +938,327 @@ func TestRelayZeroDowntimeLeaderHandoff(t *testing.T) {
 	}
 	if httpOK.Load() == 0 || postOK.Load() == 0 || wsOK.Load() == 0 {
 		t.Fatalf("insufficient traffic exercised: httpOK=%d postOK=%d wsOK=%d", httpOK.Load(), postOK.Load(), wsOK.Load())
+	}
+}
+
+// Regression test for v4 B1-1: non-idempotent POST requests must NEVER be replayed
+// after the upstream received the request (whether the upstream drops the connection
+// or returns 502/503), whereas a POST that fails to connect before any bytes are
+// written IS safely held and delivered once to the new leader.
+func TestRelayDoesNotReplayNonIdempotentPostAfterExecution(t *testing.T) {
+	var blueLeader, greenLeader atomic.Bool
+	blueLeader.Store(true)
+	greenLeader.Store(false)
+
+	var blueDropCount, blue503Count, greenCount atomic.Int64
+
+	blueApp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/drop":
+			blueDropCount.Add(1)
+			// Simulate upstream executing side effect then dropping TCP connection.
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/503":
+			blue503Count.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer blueApp.Close()
+
+	greenApp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		greenCount.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "green:"+string(body))
+	}))
+	defer greenApp.Close()
+
+	newProbe := func(flag *atomic.Bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if flag.Load() {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+	}
+	blueProbe := newProbe(&blueLeader)
+	defer blueProbe.Close()
+	greenProbe := newProbe(&greenLeader)
+	defer greenProbe.Close()
+
+	relay, err := New(Config{
+		Upstreams:            map[string]string{"blue": blueApp.URL, "green": greenApp.URL},
+		ProbeURLs:            map[string]string{"blue": blueProbe.URL, "green": greenProbe.URL},
+		InitialActive:        "blue",
+		AutoFailover:         true,
+		LeaderProbePath:      "/leaderz",
+		FailoverInterval:     50 * time.Millisecond,
+		FailoverRetryTimeout: 2 * time.Second,
+		ProbeTimeout:         500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	relay.ReconcileLeader(context.Background())
+
+	proxySrv := httptest.NewServer(relay.ProxyHandler())
+	defer proxySrv.Close()
+
+	// Case 1: POST where blue executes and drops the connection -> must NOT replay.
+	resp, err := http.Post(proxySrv.URL+"/drop", "text/plain", strings.NewReader("charge-1"))
+	if err == nil {
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			t.Fatalf("POST /drop status = %d, want 502", resp.StatusCode)
+		}
+	}
+	if got := blueDropCount.Load(); got != 1 {
+		t.Fatalf("POST /drop executed %d times on blue, want strictly 1 (no replay)", got)
+	}
+	if got := greenCount.Load(); got != 0 {
+		t.Fatalf("POST /drop unexpectedly replayed to green (%d times)", got)
+	}
+
+	// Case 2: POST where blue executes and returns 503 -> must NOT replay.
+	resp2, err := http.Post(proxySrv.URL+"/503", "text/plain", strings.NewReader("charge-2"))
+	if err != nil {
+		t.Fatalf("POST /503 unexpected transport err: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("POST /503 status = %d, want 503", resp2.StatusCode)
+	}
+	if got := blue503Count.Load(); got != 1 {
+		t.Fatalf("POST /503 executed %d times on blue, want strictly 1 (no replay)", got)
+	}
+
+	// Case 3: POST when blue is already down (dial refused before bytes written) -> safely fails over to green once.
+	blueApp.Close()
+	blueLeader.Store(false)
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		greenLeader.Store(true)
+	}()
+	resp3, err := http.Post(proxySrv.URL+"/create", "text/plain", strings.NewReader("charge-3"))
+	if err != nil {
+		t.Fatalf("POST /create during clean dial-refused failover failed: %v", err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || string(body3) != "green:charge-3" {
+		t.Fatalf("POST /create = %d %q, want 200 green:charge-3", resp3.StatusCode, string(body3))
+	}
+	if got := greenCount.Load(); got != 1 {
+		t.Fatalf("POST /create executed %d times on green, want 1", got)
+	}
+}
+
+// Regression test for v4 B1-3: Host, X-Forwarded-Proto, X-Forwarded-Host, and
+// X-Forwarded-For (with peer IP appended) are preserved to the upstream.
+func TestRelayPreservesForwardedHeadersAndHost(t *testing.T) {
+	var (
+		gotHost  string
+		gotProto string
+		gotFHost string
+		gotXFF   string
+	)
+	blueApp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost = r.Host
+		gotProto = r.Header.Get("X-Forwarded-Proto")
+		gotFHost = r.Header.Get("X-Forwarded-Host")
+		gotXFF = r.Header.Get("X-Forwarded-For")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer blueApp.Close()
+
+	relay, err := New(Config{
+		Upstreams:     map[string]string{"blue": blueApp.URL},
+		InitialActive: "blue",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	proxySrv := httptest.NewServer(relay.ProxyHandler())
+	defer proxySrv.Close()
+
+	req, err := http.NewRequest(http.MethodGet, proxySrv.URL+"/headers", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Host = "app.example.com"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	req.Header.Set("X-Forwarded-Host", "edge.example.com")
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("Do: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if gotHost != "app.example.com" {
+		t.Fatalf("Host = %q, want app.example.com", gotHost)
+	}
+	if gotProto != "https" {
+		t.Fatalf("X-Forwarded-Proto = %q, want https", gotProto)
+	}
+	if gotFHost != "edge.example.com" {
+		t.Fatalf("X-Forwarded-Host = %q, want edge.example.com", gotFHost)
+	}
+	if !strings.HasPrefix(gotXFF, "203.0.113.9, ") {
+		t.Fatalf("X-Forwarded-For = %q, want prefix '203.0.113.9, <client-ip>'", gotXFF)
+	}
+}
+
+// Regression test for v4 should-fix: an already-accepted request held during a
+// leader handoff completes cleanly even if BeginDrain is called before the new
+// leader comes up, while new requests after BeginDrain are rejected with 503.
+func TestRelayHeldRequestCompletesDuringGracefulDrain(t *testing.T) {
+	var greenLeader atomic.Bool
+	greenLeader.Store(false)
+
+	greenApp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "green-ok")
+	}))
+	defer greenApp.Close()
+
+	greenProbe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if greenLeader.Load() {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer greenProbe.Close()
+
+	relay, err := New(Config{
+		Upstreams:            map[string]string{"green": greenApp.URL},
+		ProbeURLs:            map[string]string{"green": greenProbe.URL},
+		InitialActive:        "green",
+		AutoFailover:         true,
+		LeaderProbePath:      "/leaderz",
+		FailoverRetryTimeout: 3 * time.Second,
+		ProbeTimeout:         500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	proxySrv := httptest.NewServer(relay.ProxyHandler())
+	defer proxySrv.Close()
+
+	// Start a request while no leader is healthy yet (held inside failover loop).
+	type result struct {
+		status int
+		body   string
+		err    error
+	}
+	resCh := make(chan result, 1)
+	go func() {
+		resp, err := http.Get(proxySrv.URL + "/held")
+		if err != nil {
+			resCh <- result{err: err}
+			return
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		resCh <- result{status: resp.StatusCode, body: string(b)}
+	}()
+
+	// Wait until the held request is in flight, then begin graceful drain.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		relay.stateMu.Lock()
+		n := relay.inflight
+		relay.stateMu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	drainDone := make(chan struct{})
+	go func() {
+		relay.WaitDrain(2 * time.Second)
+		close(drainDone)
+	}()
+
+	// New request after BeginDrain must be rejected with 503.
+	time.Sleep(50 * time.Millisecond)
+	newResp, err := http.Get(proxySrv.URL + "/new-after-drain")
+	if err != nil {
+		t.Fatalf("new request after BeginDrain err: %v", err)
+	}
+	newResp.Body.Close()
+	if newResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("new request after BeginDrain status = %d, want 503", newResp.StatusCode)
+	}
+
+	// Bring green leader up: the already-held request must finish 200 and WaitDrain returns.
+	greenLeader.Store(true)
+	res := <-resCh
+	if res.err != nil {
+		t.Fatalf("held request failed during graceful drain: %v", res.err)
+	}
+	if res.status != http.StatusOK || res.body != "green-ok" {
+		t.Fatalf("held request = %d %q, want 200 green-ok", res.status, res.body)
+	}
+	<-drainDone
+}
+
+// Regression test for v4 should-fix: HTTP dials are bounded by FailoverRetryTimeout
+// and cannot outlast the hold deadline.
+func TestRelayHTTPDialBoundedByHoldDeadline(t *testing.T) {
+	// Create a relay whose transport DialContext simulates a slow/hanging TCP dial
+	// that only returns when its context is canceled, verifying the deadline is respected.
+	var greenLeader atomic.Bool
+	greenLeader.Store(true)
+	greenProbe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer greenProbe.Close()
+
+	relay, err := New(Config{
+		Upstreams:            map[string]string{"green": "http://127.0.0.1:1"},
+		ProbeURLs:            map[string]string{"green": greenProbe.URL},
+		InitialActive:        "green",
+		AutoFailover:         true,
+		LeaderProbePath:      "/leaderz",
+		FailoverRetryTimeout: 250 * time.Millisecond,
+		ProbeTimeout:         5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	// Inject a hanging dialer to verify Relay's proxyTransport.DialContext cancels it
+	// at FailoverRetryTimeout (250ms) rather than ProbeTimeout (5s).
+	relay.dialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	relay.ReconcileLeader(context.Background())
+
+	proxySrv := httptest.NewServer(relay.ProxyHandler())
+	defer proxySrv.Close()
+
+	start := time.Now()
+	resp, err := http.Get(proxySrv.URL + "/hang")
+	elapsed := time.Since(start)
+	if err == nil {
+		resp.Body.Close()
+	}
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("HTTP dial outlasted FailoverRetryTimeout (250ms): took %v", elapsed)
 	}
 }

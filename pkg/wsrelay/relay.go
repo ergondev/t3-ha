@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"net/url"
 	"sort"
@@ -242,6 +243,7 @@ type Relay struct {
 	upstreams      map[string]*Upstream
 	httpClient     *http.Client
 	proxyTransport *http.Transport
+	dialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 	failoverProxy  *httputil.ReverseProxy
 	active         atomic.Pointer[Upstream]
 	switchMu       sync.Mutex
@@ -287,7 +289,7 @@ func New(cfg Config) (*Relay, error) {
 			cfg.FailoverInterval = 1 * time.Second
 		}
 		if cfg.FailoverRetryTimeout <= 0 {
-			cfg.FailoverRetryTimeout = 5 * time.Second
+			cfg.FailoverRetryTimeout = 15 * time.Second
 		}
 	}
 	if cfg.Logger == nil {
@@ -317,6 +319,10 @@ func New(cfg Config) (*Relay, error) {
 	} else {
 		proxyTransport = &http.Transport{}
 	}
+	baseDialer := &net.Dialer{
+		Timeout:   cfg.ProbeTimeout,
+		KeepAlive: 30 * time.Second,
+	}
 
 	drainCtx, drainCancel := context.WithCancel(context.Background())
 	r := &Relay{
@@ -324,16 +330,45 @@ func New(cfg Config) (*Relay, error) {
 		upstreams:      ups,
 		httpClient:     hc,
 		proxyTransport: proxyTransport,
+		dialContext:    baseDialer.DialContext,
 		drainedCh:      make(chan struct{}),
 		drainCtx:       drainCtx,
 		drainCancel:    drainCancel,
+	}
+	proxyTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		dialTimeout := cfg.ProbeTimeout
+		if dl, ok := ctx.Value(failoverDeadlineKey{}).(time.Time); ok {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return nil, context.DeadlineExceeded
+			}
+			if rem < dialTimeout {
+				dialTimeout = rem
+			}
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+		return r.dialContext(dialCtx, network, addr)
 	}
 	r.failoverProxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			if cur := r.active.Load(); cur != nil {
 				pr.SetURL(cur.Target)
 			}
+			// Preserve the client's original Host header (matching NewSingleHostReverseProxy).
+			pr.Out.Host = pr.In.Host
+			// Preserve incoming X-Forwarded-For chain before appending the peer IP.
+			if xff := pr.In.Header["X-Forwarded-For"]; len(xff) > 0 {
+				pr.Out.Header["X-Forwarded-For"] = append([]string(nil), xff...)
+			}
 			pr.SetXForwarded()
+			// Preserve upstream proxy/ingress X-Forwarded-Proto and X-Forwarded-Host when supplied.
+			if proto := pr.In.Header.Get("X-Forwarded-Proto"); proto != "" {
+				pr.Out.Header.Set("X-Forwarded-Proto", proto)
+			}
+			if host := pr.In.Header.Get("X-Forwarded-Host"); host != "" {
+				pr.Out.Header.Set("X-Forwarded-Host", host)
+			}
 		},
 		Transport: &failoverRoundTripper{relay: r},
 	}
@@ -427,7 +462,7 @@ func (r *Relay) probeUpstreamPath(ctx context.Context, up *Upstream, path string
 // slot to a healthy leader if the current active slot is not leader, and updates
 // upstream health so /readyz fails (503) whenever no upstream is currently leader.
 func (r *Relay) ReconcileLeader(ctx context.Context) {
-	if r.isDraining() || r.notReady.Load() {
+	if r.drainCtx.Err() != nil {
 		return
 	}
 	path := r.cfg.LeaderProbePath
@@ -460,7 +495,7 @@ func (r *Relay) ReconcileLeader(ctx context.Context) {
 	r.switchMu.Lock()
 	defer r.switchMu.Unlock()
 
-	if r.isDraining() || r.notReady.Load() {
+	if r.drainCtx.Err() != nil {
 		return
 	}
 
@@ -536,8 +571,19 @@ func (r *Relay) failoverRetryTimeout() time.Duration {
 	return r.cfg.FailoverRetryTimeout
 }
 
+type failoverDeadlineKey struct{}
+
+func isIdempotentMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, http.MethodPut, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *Relay) shouldRetryFailover(retryTimeout time.Duration, deadline time.Time, ctx context.Context) bool {
-	return retryTimeout > 0 && time.Now().Before(deadline) && ctx.Err() == nil && !r.isDraining() && r.drainCtx.Err() == nil
+	return retryTimeout > 0 && time.Now().Before(deadline) && ctx.Err() == nil && r.drainCtx.Err() == nil
 }
 
 func (r *Relay) waitRetryBackoff(ctx context.Context) bool {
@@ -545,7 +591,7 @@ func (r *Relay) waitRetryBackoff(ctx context.Context) bool {
 	defer timer.Stop()
 	select {
 	case <-timer.C:
-		return ctx.Err() == nil && !r.isDraining() && r.drainCtx.Err() == nil
+		return ctx.Err() == nil && r.drainCtx.Err() == nil
 	case <-ctx.Done():
 		return false
 	case <-r.drainCtx.Done():
@@ -604,7 +650,6 @@ func (rt *failoverRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 		attemptReq := req.Clone(req.Context())
 		attemptReq.URL.Scheme = up.Target.Scheme
 		attemptReq.URL.Host = up.Target.Host
-		attemptReq.Host = up.Target.Host
 		up.activeHTTP.Add(1)
 		resp, err := r.proxyTransport.RoundTrip(attemptReq)
 		if err != nil {
@@ -648,7 +693,7 @@ func (rt *failoverRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 
 	var lastErr error
 	for {
-		if r.isDraining() || r.drainCtx.Err() != nil {
+		if r.drainCtx.Err() != nil {
 			return nil, errors.New("wsrelay: relay is draining")
 		}
 		if err := req.Context().Err(); err != nil {
@@ -676,10 +721,15 @@ func (rt *failoverRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 			return nil, errors.New("wsrelay: no active upstream")
 		}
 
-		attemptReq := req.Clone(req.Context())
+		var wroteAny atomic.Bool
+		attemptCtx := context.WithValue(req.Context(), failoverDeadlineKey{}, deadline)
+		attemptCtx = httptrace.WithClientTrace(attemptCtx, &httptrace.ClientTrace{
+			WroteHeaders: func() { wroteAny.Store(true) },
+			WroteRequest: func(httptrace.WroteRequestInfo) { wroteAny.Store(true) },
+		})
+		attemptReq := req.Clone(attemptCtx)
 		attemptReq.URL.Scheme = up.Target.Scheme
 		attemptReq.URL.Host = up.Target.Host
-		attemptReq.Host = up.Target.Host
 		if hasBufferedBody {
 			attemptReq.Body = io.NopCloser(bytes.NewReader(bufferedBody))
 			attemptReq.ContentLength = int64(len(bufferedBody))
@@ -694,7 +744,7 @@ func (rt *failoverRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 		resp, err := r.proxyTransport.RoundTrip(attemptReq)
 		if err == nil {
 			if (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable) &&
-				canRetryBody() && r.shouldRetryFailover(retryTimeout, deadline, req.Context()) {
+				isIdempotentMethod(req.Method) && canRetryBody() && r.shouldRetryFailover(retryTimeout, deadline, req.Context()) {
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 				_ = resp.Body.Close()
 				up.activeHTTP.Add(-1)
@@ -717,7 +767,10 @@ func (rt *failoverRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 
 		up.activeHTTP.Add(-1)
 		lastErr = err
-		if !canRetryBody() || !r.shouldRetryFailover(retryTimeout, deadline, req.Context()) {
+		// Never replay a non-idempotent request (e.g. POST) once headers/body were written
+		// to the upstream connection, since the upstream may have already executed it.
+		canRetryMethod := !wroteAny.Load() || isIdempotentMethod(req.Method)
+		if !canRetryMethod || !canRetryBody() || !r.shouldRetryFailover(retryTimeout, deadline, req.Context()) {
 			return nil, err
 		}
 		r.probeLeadersOnce(retryCtx)
@@ -1068,7 +1121,7 @@ func (r *Relay) handleWebSocket(w http.ResponseWriter, req *http.Request, initia
 	)
 
 	for attempt := 0; ; attempt++ {
-		if r.isDraining() || proxyCtx.Err() != nil {
+		if proxyCtx.Err() != nil {
 			http.Error(w, "relay is draining", http.StatusServiceUnavailable)
 			return
 		}
@@ -1106,7 +1159,7 @@ func (r *Relay) handleWebSocket(w http.ResponseWriter, req *http.Request, initia
 
 		// Recheck active slot after registration so a switchover that already completed
 		// draining cannot miss this connection.
-		if r.isDraining() {
+		if proxyCtx.Err() != nil {
 			tc.close()
 			up.untrackWS(tc)
 			http.Error(w, "relay is draining", http.StatusServiceUnavailable)
@@ -1122,8 +1175,16 @@ func (r *Relay) handleWebSocket(w http.ResponseWriter, req *http.Request, initia
 			return
 		}
 
+		attemptDialCtx := dialCtx
+		var attemptDialCancel context.CancelFunc
+		if retryTimeout > 0 {
+			attemptDialCtx, attemptDialCancel = context.WithDeadline(dialCtx, deadline)
+		}
 		var err error
-		backendConn, err = r.dialUpstream(dialCtx, up.Target)
+		backendConn, err = r.dialUpstream(attemptDialCtx, up.Target)
+		if attemptDialCancel != nil {
+			attemptDialCancel()
+		}
 		if err != nil {
 			tc.close()
 			up.untrackWS(tc)
@@ -1142,16 +1203,29 @@ func (r *Relay) handleWebSocket(w http.ResponseWriter, req *http.Request, initia
 		if !tc.setServer(backendConn) {
 			tc.close()
 			up.untrackWS(tc)
-			if !r.isDraining() && r.shouldRetryFailover(retryTimeout, deadline, proxyCtx) {
+			if r.shouldRetryFailover(retryTimeout, deadline, proxyCtx) {
 				continue
 			}
 			http.Error(w, "upstream drained during connect", http.StatusServiceUnavailable)
 			return
 		}
 
-		// Rewrite Host header to match upstream target and forward original upgrade request.
+		if retryTimeout > 0 {
+			_ = backendConn.SetDeadline(deadline)
+		}
+
+		// Preserve client Host and forwarded headers on upgrade request.
 		outReq := req.Clone(dialCtx)
-		outReq.Host = up.Target.Host
+		if outReq.Host == "" {
+			outReq.Host = up.Target.Host
+		}
+		if clientIP, _, splitErr := net.SplitHostPort(req.RemoteAddr); splitErr == nil && clientIP != "" {
+			if prior := outReq.Header.Get("X-Forwarded-For"); prior != "" {
+				outReq.Header.Set("X-Forwarded-For", prior+", "+clientIP)
+			} else {
+				outReq.Header.Set("X-Forwarded-For", clientIP)
+			}
+		}
 		outReq.Body = http.NoBody
 		if err := outReq.Write(backendConn); err != nil {
 			tc.close()
@@ -1205,6 +1279,9 @@ func (r *Relay) handleWebSocket(w http.ResponseWriter, req *http.Request, initia
 			return
 		}
 
+		if retryTimeout > 0 {
+			_ = backendConn.SetDeadline(time.Time{})
+		}
 		break
 	}
 

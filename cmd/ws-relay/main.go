@@ -30,7 +30,7 @@ func main() {
 		autoFailover         = flag.Bool("auto-failover", envOrDefault("WS_RELAY_AUTO_FAILOVER", "false") == "true", "Automatically follow whichever upstream reports 200 on leader-probe-path")
 		leaderProbePath      = flag.String("leader-probe-path", envOrDefault("WS_RELAY_LEADER_PROBE_PATH", "/leaderz"), "Upstream leader probe path used when --auto-failover is enabled")
 		failoverInterval     = flag.Duration("failover-interval", 1*time.Second, "Leader probe interval when --auto-failover is enabled")
-		failoverRetryTimeout = flag.Duration("failover-retry-timeout", 5*time.Second, "Maximum time to hold and retry pre-response HTTP and WebSocket requests during leader failover")
+		failoverRetryTimeout = flag.Duration("failover-retry-timeout", 15*time.Second, "Maximum time to hold and retry pre-response HTTP and WebSocket requests during leader failover")
 		probeTimeout         = flag.Duration("probe-timeout", 3*time.Second, "Upstream readiness probe timeout")
 		drainTimeout    = flag.Duration("drain-timeout", 15*time.Second, "Graceful drain timeout for old upstream sessions")
 		shutdownDelay   = flag.Duration("shutdown-delay", 2*time.Second, "Delay after marking /readyz 503 for endpoint propagation before closing listeners")
