@@ -1,0 +1,14 @@
+t3-ha has been deployed into namespace {{ .Release.Namespace }}.
+
+Components:
+- Lease supervisor StatefulSet: {{ include "t3-ha.fullname" . }}
+  Lease name: {{ include "t3-ha.leaseName" . }}
+  StorageClass: {{ default "<cluster default>" .Values.persistence.storageClassName }}
+{{- if .Values.wsRelay.enabled }}
+- WebSocket relay Service: {{ include "t3-ha.fullname" . }}-ws-relay:{{ .Values.wsRelay.service.port }}
+  Admin endpoint (cluster-internal): {{ include "t3-ha.fullname" . }}-ws-relay:{{ .Values.wsRelay.adminPort }}
+{{- end }}
+{{- if .Values.snapshot.enabled }}
+- Pre-upgrade CSI VolumeSnapshot hook: enabled
+  VolumeSnapshotClass: {{ default "<cluster default>" .Values.snapshot.volumeSnapshotClassName }}
+{{- end }}

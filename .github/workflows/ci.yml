@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Go vet, test, build & invariants
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify storage-backend abstraction invariant
+        run: ./scripts/check-storage-abstraction.sh
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test -race
+        run: go test -race -v ./...
+
+      - name: go build
+        run: go build -o /dev/null ./cmd/...
+
+  helm:
+    name: Helm lint & template
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint Helm chart (defaults)
+        run: helm lint deploy/charts/t3-ha
+
+      - name: Template Helm chart (defaults)
+        run: helm template t3-ha deploy/charts/t3-ha >/dev/null
+
+      - name: Lint Helm chart (with custom StorageClass and pre-upgrade snapshot hook)
+        run: >
+          helm lint deploy/charts/t3-ha
+          --set persistence.storageClassName=standard
+          --set snapshot.enabled=true
+          --set snapshot.volumeSnapshotClassName=csi-standard
+
+      - name: Template Helm chart (with pre-upgrade snapshot hook)
+        run: >
+          helm template t3-ha deploy/charts/t3-ha
+          --set persistence.storageClassName=standard
+          --set snapshot.enabled=true
+          --set snapshot.volumeSnapshotClassName=csi-standard
+          >/dev/null

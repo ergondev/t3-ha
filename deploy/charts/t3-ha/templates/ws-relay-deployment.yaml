@@ -1,0 +1,64 @@
+{{- if .Values.wsRelay.enabled -}}
+{{- $defaultUpstream := printf "http://%s:%v" (include "t3-ha.fullname" .) .Values.app.port -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "t3-ha.fullname" . }}-ws-relay
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "t3-ha.labels" . | nindent 4 }}
+    app.kubernetes.io/component: ws-relay
+spec:
+  replicas: {{ .Values.wsRelay.replicas }}
+  selector:
+    matchLabels:
+      {{- include "t3-ha.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: ws-relay
+  template:
+    metadata:
+      labels:
+        {{- include "t3-ha.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: ws-relay
+    spec:
+      serviceAccountName: {{ include "t3-ha.serviceAccountName" . }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: ws-relay
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /usr/local/bin/ws-relay
+          args:
+            - --listen-addr=:{{ .Values.wsRelay.listenPort }}
+            - --admin-addr=:{{ .Values.wsRelay.adminPort }}
+            - --blue-url={{ default $defaultUpstream .Values.wsRelay.blueUrl }}
+            - --green-url={{ default $defaultUpstream .Values.wsRelay.greenUrl }}
+            - --active={{ .Values.wsRelay.initialActive }}
+            - --ready-path={{ .Values.wsRelay.readyPath }}
+            - --probe-timeout={{ .Values.wsRelay.probeTimeout }}
+            - --drain-timeout={{ .Values.wsRelay.drainTimeout }}
+            - --shutdown-timeout={{ .Values.wsRelay.shutdownTimeout }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.wsRelay.listenPort }}
+              protocol: TCP
+            - name: admin
+              containerPort: {{ .Values.wsRelay.adminPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          {{- with .Values.wsRelay.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: t3-ha
+description: Standard-Kubernetes HA supervisor, blue-green WebSocket relay, and CSI VolumeSnapshot rollback chart for T3 Code
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

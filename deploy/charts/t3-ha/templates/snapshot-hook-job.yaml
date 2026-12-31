@@ -1,0 +1,40 @@
+{{- if .Values.snapshot.enabled -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "t3-ha.fullname" . }}-pre-upgrade-snapshot
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "t3-ha.labels" . | nindent 4 }}
+    app.kubernetes.io/component: snapshot
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels:
+        {{- include "t3-ha.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: snapshot
+    spec:
+      serviceAccountName: {{ include "t3-ha.serviceAccountName" . }}
+      restartPolicy: Never
+      containers:
+        - name: t3-ha-snapshot
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /usr/local/bin/t3-ha-snapshot
+          args:
+            - create
+            - --namespace={{ .Release.Namespace }}
+            - --pvc-name={{ include "t3-ha.pvcName" . }}
+            {{- if .Values.snapshot.volumeSnapshotClassName }}
+            - --snapshot-class={{ .Values.snapshot.volumeSnapshotClassName }}
+            {{- end }}
+            - --keep={{ .Values.snapshot.keep }}
+            - --timeout={{ .Values.snapshot.timeout }}
+            - --poll-interval={{ .Values.snapshot.pollInterval }}
+{{- end }}

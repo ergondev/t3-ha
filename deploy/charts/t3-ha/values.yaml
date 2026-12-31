@@ -1,0 +1,78 @@
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+image:
+  repository: ghcr.io/ergondev/t3-ha
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+app:
+  command:
+    - /usr/local/bin/t3-server
+  args: []
+  port: 3773
+  env: []
+
+supervisor:
+  leaseName: ""
+  leaseDuration: 15s
+  renewInterval: 5s
+  retryPeriod: 2s
+  stopGracePeriod: 10s
+  probePort: 8081
+
+statefulset:
+  replicas: 1
+  terminationGracePeriodSeconds: 30
+  resources: {}
+  podSecurityContext:
+    fsGroup: 1000
+    runAsNonRoot: true
+    runAsUser: 1000
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: false
+    capabilities:
+      drop:
+        - ALL
+
+persistence:
+  enabled: true
+  # Empty string uses the cluster default StorageClass.
+  storageClassName: ""
+  accessModes:
+    - ReadWriteOnce
+  size: 10Gi
+  mountPath: /data
+
+wsRelay:
+  enabled: true
+  replicas: 2
+  listenPort: 8080
+  adminPort: 8082
+  initialActive: blue
+  blueUrl: ""
+  greenUrl: ""
+  readyPath: /readyz
+  probeTimeout: 3s
+  drainTimeout: 15s
+  shutdownTimeout: 20s
+  resources: {}
+  service:
+    type: ClusterIP
+    port: 8080
+
+snapshot:
+  # Optional Helm pre-upgrade hook Job creating a standard CSI VolumeSnapshot.
+  enabled: false
+  # Empty string uses the cluster default VolumeSnapshotClass.
+  volumeSnapshotClassName: ""
+  pvcName: ""
+  keep: 3
+  timeout: 5m
+  pollInterval: 2s
