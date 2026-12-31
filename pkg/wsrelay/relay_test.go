@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -429,5 +431,244 @@ func TestRelayRejectsNon101WebSocketTunnel(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if got := relay.Status().Upstreams["blue"].ActiveWS; got != 0 {
 		t.Fatalf("expected ActiveWS == 0 after non-101 rejection, got %d", got)
+	}
+}
+
+// Regression test from probe 6: blue -> green -> blue inside DrainTimeout must
+// cancel the stale drain on blue so new sessions on active blue are never closed.
+func TestRelaySwitchBackCancelsStaleDrain(t *testing.T) {
+	wsUp := func() *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/readyz" {
+				return
+			}
+			c, _, _ := w.(http.Hijacker).Hijack()
+			_, _ = fmt.Fprint(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+			b := make([]byte, 1)
+			_, _ = c.Read(b)
+			_ = c.Close()
+		}))
+	}
+
+	b, g := wsUp(), wsUp()
+	defer b.Close()
+	defer g.Close()
+
+	r, err := New(Config{
+		Upstreams:     map[string]string{"blue": b.URL, "green": g.URL},
+		InitialActive: "blue",
+		DrainTimeout:  300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := httptest.NewServer(r.ProxyHandler())
+	defer s.Close()
+
+	dial := func() net.Conn {
+		c, err := net.Dial("tcp", s.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fmt.Fprint(c, "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatal(err, resp)
+		}
+		return c
+	}
+
+	first := dial()
+	defer first.Close()
+
+	for _, n := range []string{"green", "blue"} {
+		if err := r.Switch(context.Background(), n); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c := dial()
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(600 * time.Millisecond))
+	_, err = c.Read(make([]byte, 1))
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		return
+	}
+	t.Fatalf("NEW session on ACTIVE %q was closed by stale drain: %v", r.Active(), err)
+}
+
+// Regression test for finding 5: MarkNotReady flips /readyz to 503 immediately
+// while continuing to proxy traffic cleanly during shutdown-delay; new requests
+// are rejected with 503 only after BeginDrain is called.
+func TestRelayMarkNotReadyStillProxiesUntilBeginDrain(t *testing.T) {
+	var ok atomic.Bool
+	ok.Store(true)
+	blue := newMockUpstream("blue", &ok)
+	defer blue.Close()
+
+	r, err := New(Config{
+		Upstreams:     map[string]string{"blue": blue.URL},
+		InitialActive: "blue",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxySrv := httptest.NewServer(r.ProxyHandler())
+	defer proxySrv.Close()
+	probeSrv := httptest.NewServer(r.ProbeHandler())
+	defer probeSrv.Close()
+
+	// Step 1: MarkNotReady -> /readyz is 503, but HTTP & WS proxy requests still succeed.
+	r.MarkNotReady()
+	pr, err := http.Get(probeSrv.URL + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.Body.Close()
+	if pr.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz after MarkNotReady = %d, want 503", pr.StatusCode)
+	}
+
+	resp, err := http.Get(proxySrv.URL + "/during-shutdown-delay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "blue" {
+		t.Fatalf("request during shutdown-delay = %d %q, want 200 blue", resp.StatusCode, string(body))
+	}
+
+	// Step 2: BeginDrain -> new proxy requests are now rejected with 503.
+	r.BeginDrain()
+	resp2, err := http.Get(proxySrv.URL + "/after-begin-drain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("request after BeginDrain = %d, want 503", resp2.StatusCode)
+	}
+}
+
+// Regression test for finding 4: auto-failover probes /leaderz on separate probe URLs,
+// switches to whichever upstream is leader, fails /readyz (503) when no upstream is
+// leader, and preserves manual POST /switch compatibility.
+func TestRelayAutoFailoverFollowsLeaderzAndFailsReadyzWhenNoLeader(t *testing.T) {
+	var blueLeader, greenLeader atomic.Bool
+	blueLeader.Store(false)
+	greenLeader.Store(true)
+
+	newLeaderProbe := func(isLeader *atomic.Bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/leaderz" && isLeader.Load() {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+	}
+
+	var dummy atomic.Bool
+	blueApp := newMockUpstream("blue", &dummy)
+	defer blueApp.Close()
+	greenApp := newMockUpstream("green", &dummy)
+	defer greenApp.Close()
+	blueProbe := newLeaderProbe(&blueLeader)
+	defer blueProbe.Close()
+	greenProbe := newLeaderProbe(&greenLeader)
+	defer greenProbe.Close()
+
+	r, err := New(Config{
+		Upstreams: map[string]string{
+			"blue":  blueApp.URL,
+			"green": greenApp.URL,
+		},
+		ProbeURLs: map[string]string{
+			"blue":  blueProbe.URL,
+			"green": greenProbe.URL,
+		},
+		InitialActive:    "blue",
+		AutoFailover:     true,
+		LeaderProbePath:  "/leaderz",
+		FailoverInterval: 30 * time.Millisecond,
+		ProbeTimeout:     500 * time.Millisecond,
+		DrainTimeout:     200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxySrv := httptest.NewServer(r.ProxyHandler())
+	defer proxySrv.Close()
+	probeSrv := httptest.NewServer(r.ProbeHandler())
+	defer probeSrv.Close()
+
+	// Before first reconcile, auto-failover relay is not yet ready.
+	if r.Ready() {
+		t.Fatal("expected Ready() == false before initial leader probe")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.RunAutoFailover(ctx)
+
+	waitCond := func(cond func() bool, msg string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatal(msg)
+	}
+
+	// Green is leader -> relay must auto-switch from initial blue to green and report /readyz 200.
+	waitCond(func() bool { return r.Active() == "green" && r.Ready() }, "relay did not auto-failover to green")
+	resp, err := http.Get(proxySrv.URL + "/ping")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "green" {
+		t.Fatalf("proxied body = %q, want green", string(body))
+	}
+
+	// Failover: green loses leadership, blue becomes leader -> relay follows to blue.
+	greenLeader.Store(false)
+	blueLeader.Store(true)
+	waitCond(func() bool { return r.Active() == "blue" && r.Ready() }, "relay did not auto-failover to blue")
+
+	// Manual switch when both are healthy sticks on the chosen target.
+	greenLeader.Store(true)
+	if err := r.Switch(context.Background(), "green"); err != nil {
+		t.Fatalf("manual Switch to green: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if r.Active() != "green" {
+		t.Fatalf("expected manual Switch target green to stick while healthy, got %q", r.Active())
+	}
+
+	// No upstream is leader -> /readyz MUST return 503.
+	blueLeader.Store(false)
+	greenLeader.Store(false)
+	waitCond(func() bool { return !r.Ready() }, "relay stayed ready when no upstream was leader")
+	pr, err := http.Get(probeSrv.URL + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.Body.Close()
+	if pr.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz with no leader = %d, want 503", pr.StatusCode)
+	}
+}
+
+func TestTLSConnImplementsCloseWrite(t *testing.T) {
+	var conn net.Conn = (*tls.Conn)(nil)
+	if _, ok := conn.(interface{ CloseWrite() error }); !ok {
+		t.Fatal("expected *tls.Conn to satisfy CloseWrite() error interface")
 	}
 }

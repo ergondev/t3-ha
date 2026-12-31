@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,14 +23,47 @@ import (
 
 // Upstream describes a named blue/green backend slot.
 type Upstream struct {
-	Name       string
-	Target     *url.URL
-	ReadyPath  string
-	proxy      *httputil.ReverseProxy
-	mu         sync.Mutex
-	activeHTTP atomic.Int64
-	activeWS   atomic.Int64
-	wsConns    map[*trackedConn]struct{}
+	Name        string
+	Target      *url.URL
+	ProbeTarget *url.URL
+	ReadyPath   string
+	proxy       *httputil.ReverseProxy
+	mu          sync.Mutex
+	activeHTTP  atomic.Int64
+	activeWS    atomic.Int64
+	wsConns     map[*trackedConn]struct{}
+
+	drainMu     sync.Mutex
+	drainCancel context.CancelFunc
+	drainGen    uint64
+}
+
+func (u *Upstream) cancelDrain() {
+	u.drainMu.Lock()
+	u.drainGen++
+	if u.drainCancel != nil {
+		u.drainCancel()
+		u.drainCancel = nil
+	}
+	u.drainMu.Unlock()
+}
+
+func (u *Upstream) startDrain(parent context.Context) (context.Context, uint64) {
+	u.drainMu.Lock()
+	defer u.drainMu.Unlock()
+	if u.drainCancel != nil {
+		u.drainCancel()
+	}
+	u.drainGen++
+	ctx, cancel := context.WithCancel(parent)
+	u.drainCancel = cancel
+	return ctx, u.drainGen
+}
+
+func (u *Upstream) isDrainCurrent(gen uint64) bool {
+	u.drainMu.Lock()
+	defer u.drainMu.Unlock()
+	return u.drainGen == gen
 }
 
 type trackedConn struct {
@@ -97,7 +131,7 @@ func (tc *trackedConn) close() {
 	}
 }
 
-func newUpstream(name string, rawURL string, readyPath string) (*Upstream, error) {
+func newUpstream(name string, rawURL string, rawProbeURL string, readyPath string) (*Upstream, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("wsrelay: parse upstream %q url %q: %w", name, rawURL, err)
@@ -105,16 +139,28 @@ func newUpstream(name string, rawURL string, readyPath string) (*Upstream, error
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, fmt.Errorf("wsrelay: upstream %q url scheme must be http or https, got %q", name, u.Scheme)
 	}
+	probeTarget := u
+	if rawProbeURL != "" {
+		pu, err := url.Parse(rawProbeURL)
+		if err != nil {
+			return nil, fmt.Errorf("wsrelay: parse upstream %q probe url %q: %w", name, rawProbeURL, err)
+		}
+		if pu.Scheme != "http" && pu.Scheme != "https" {
+			return nil, fmt.Errorf("wsrelay: upstream %q probe url scheme must be http or https, got %q", name, pu.Scheme)
+		}
+		probeTarget = pu
+	}
 	if readyPath == "" {
 		readyPath = "/readyz"
 	}
 	proxy := httputil.NewSingleHostReverseProxy(u)
 	return &Upstream{
-		Name:      name,
-		Target:    u,
-		ReadyPath: readyPath,
-		proxy:     proxy,
-		wsConns:   make(map[*trackedConn]struct{}),
+		Name:        name,
+		Target:      u,
+		ProbeTarget: probeTarget,
+		ReadyPath:   readyPath,
+		proxy:       proxy,
+		wsConns:     make(map[*trackedConn]struct{}),
 	}, nil
 }
 
@@ -151,22 +197,28 @@ func (u *Upstream) activeTotal() int64 {
 
 // Config configures a blue-green WebSocket/HTTP Relay.
 type Config struct {
-	Upstreams       map[string]string
-	InitialActive   string
-	ReadyPath       string
-	AdminToken      string
-	ProbeTimeout    time.Duration
-	DrainTimeout    time.Duration
-	ShutdownTimeout time.Duration
-	HTTPClient      *http.Client
-	Logger          *slog.Logger
+	Upstreams        map[string]string
+	ProbeURLs        map[string]string
+	InitialActive    string
+	ReadyPath        string
+	AutoFailover     bool
+	LeaderProbePath  string
+	FailoverInterval time.Duration
+	AdminToken       string
+	ProbeTimeout     time.Duration
+	DrainTimeout     time.Duration
+	ShutdownTimeout  time.Duration
+	HTTPClient       *http.Client
+	Logger           *slog.Logger
 }
 
 // Status reports the relay's current routing and connection state.
 type Status struct {
-	Active    string                    `json:"active"`
-	Ready     bool                      `json:"ready"`
-	Upstreams map[string]UpstreamStatus `json:"upstreams"`
+	Active          string                    `json:"active"`
+	Ready           bool                      `json:"ready"`
+	AutoFailover    bool                      `json:"autoFailover,omitempty"`
+	UpstreamHealthy bool                      `json:"upstreamHealthy"`
+	Upstreams       map[string]UpstreamStatus `json:"upstreams"`
 }
 
 // UpstreamStatus reports connection counts for a single upstream slot.
@@ -177,13 +229,16 @@ type UpstreamStatus struct {
 }
 
 // Relay is a blue-green HTTP and WebSocket reverse proxy with readiness-checked
-// switchover and graceful connection draining.
+// switchover, optional automatic leader-following failover, and graceful connection draining.
 type Relay struct {
 	cfg        Config
 	upstreams  map[string]*Upstream
 	httpClient *http.Client
 	active     atomic.Pointer[Upstream]
 	switchMu   sync.Mutex
+
+	notReady        atomic.Bool
+	upstreamHealthy atomic.Bool
 
 	stateMu       sync.Mutex
 	draining      bool
@@ -212,6 +267,14 @@ func New(cfg Config) (*Relay, error) {
 	if cfg.ShutdownTimeout <= 0 {
 		cfg.ShutdownTimeout = 18 * time.Second
 	}
+	if cfg.AutoFailover {
+		if cfg.LeaderProbePath == "" {
+			cfg.LeaderProbePath = "/leaderz"
+		}
+		if cfg.FailoverInterval <= 0 {
+			cfg.FailoverInterval = 1 * time.Second
+		}
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
@@ -222,7 +285,7 @@ func New(cfg Config) (*Relay, error) {
 
 	ups := make(map[string]*Upstream, len(cfg.Upstreams))
 	for name, rawURL := range cfg.Upstreams {
-		up, err := newUpstream(name, rawURL, cfg.ReadyPath)
+		up, err := newUpstream(name, rawURL, cfg.ProbeURLs[name], cfg.ReadyPath)
 		if err != nil {
 			return nil, err
 		}
@@ -243,6 +306,9 @@ func New(cfg Config) (*Relay, error) {
 		drainCancel: drainCancel,
 	}
 	r.active.Store(initial)
+	if !cfg.AutoFailover {
+		r.upstreamHealthy.Store(true)
+	}
 	return r, nil
 }
 
@@ -260,17 +326,30 @@ func (r *Relay) isDraining() bool {
 	return r.draining
 }
 
-// Ready reports whether the relay is accepting new traffic.
+// Ready reports whether the relay is ready to receive new traffic from Kubernetes
+// Services. It returns false once MarkNotReady or BeginDrain is called, or when
+// AutoFailover is enabled and no upstream currently reports healthy on LeaderProbePath.
 func (r *Relay) Ready() bool {
-	return !r.isDraining() && r.active.Load() != nil
+	if r.notReady.Load() || r.isDraining() {
+		return false
+	}
+	if r.active.Load() == nil {
+		return false
+	}
+	if r.cfg.AutoFailover && !r.upstreamHealthy.Load() {
+		return false
+	}
+	return true
 }
 
 // Status returns a snapshot of the relay's active upstream and connection counts.
 func (r *Relay) Status() Status {
 	st := Status{
-		Active:    r.Active(),
-		Ready:     r.Ready(),
-		Upstreams: make(map[string]UpstreamStatus, len(r.upstreams)),
+		Active:          r.Active(),
+		Ready:           r.Ready(),
+		AutoFailover:    r.cfg.AutoFailover,
+		UpstreamHealthy: r.upstreamHealthy.Load(),
+		Upstreams:       make(map[string]UpstreamStatus, len(r.upstreams)),
 	}
 	for name, up := range r.upstreams {
 		st.Upstreams[name] = UpstreamStatus{
@@ -284,10 +363,18 @@ func (r *Relay) Status() Status {
 
 // ProbeUpstream checks the target upstream's readiness endpoint.
 func (r *Relay) ProbeUpstream(ctx context.Context, up *Upstream) error {
+	return r.probeUpstreamPath(ctx, up, up.ReadyPath)
+}
+
+func (r *Relay) probeUpstreamPath(ctx context.Context, up *Upstream, path string) error {
 	probeCtx, cancel := context.WithTimeout(ctx, r.cfg.ProbeTimeout)
 	defer cancel()
 
-	probeURL := up.Target.ResolveReference(&url.URL{Path: up.ReadyPath})
+	base := up.ProbeTarget
+	if base == nil {
+		base = up.Target
+	}
+	probeURL := base.ResolveReference(&url.URL{Path: path})
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL.String(), nil)
 	if err != nil {
 		return err
@@ -304,8 +391,95 @@ func (r *Relay) ProbeUpstream(ctx context.Context, up *Upstream) error {
 	return nil
 }
 
+// ReconcileLeader probes all upstreams on LeaderProbePath, switches the active
+// slot to a healthy leader if the current active slot is not leader, and updates
+// upstream health so /readyz fails (503) whenever no upstream is currently leader.
+func (r *Relay) ReconcileLeader(ctx context.Context) {
+	if r.isDraining() || r.notReady.Load() {
+		return
+	}
+	path := r.cfg.LeaderProbePath
+	if path == "" {
+		path = "/leaderz"
+	}
+
+	names := make([]string, 0, len(r.upstreams))
+	for name := range r.upstreams {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	healthy := make(map[string]bool, len(names))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, name := range names {
+		up := r.upstreams[name]
+		wg.Add(1)
+		go func(u *Upstream) {
+			defer wg.Done()
+			ok := r.probeUpstreamPath(ctx, u, path) == nil
+			mu.Lock()
+			healthy[u.Name] = ok
+			mu.Unlock()
+		}(up)
+	}
+	wg.Wait()
+
+	r.switchMu.Lock()
+	defer r.switchMu.Unlock()
+
+	if r.isDraining() || r.notReady.Load() {
+		return
+	}
+
+	cur := r.active.Load()
+	if cur != nil && healthy[cur.Name] {
+		r.upstreamHealthy.Store(true)
+		return
+	}
+
+	for _, name := range names {
+		if !healthy[name] {
+			continue
+		}
+		next := r.upstreams[name]
+		next.cancelDrain()
+		r.active.Store(next)
+		r.upstreamHealthy.Store(true)
+		if cur != nil && cur.Name != next.Name {
+			r.cfg.Logger.Info("auto-failover switched active upstream", "from", cur.Name, "to", next.Name)
+			dCtx, gen := cur.startDrain(r.drainCtx)
+			go r.drainUpstream(dCtx, cur, gen, r.cfg.DrainTimeout)
+		}
+		return
+	}
+
+	if r.upstreamHealthy.Swap(false) {
+		r.cfg.Logger.Warn("no healthy leader upstream found; marking relay not ready")
+	}
+}
+
+// RunAutoFailover runs periodic leader probes until ctx is canceled.
+func (r *Relay) RunAutoFailover(ctx context.Context) {
+	if !r.cfg.AutoFailover {
+		return
+	}
+	r.ReconcileLeader(ctx)
+	ticker := time.NewTicker(r.cfg.FailoverInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			r.ReconcileLeader(ctx)
+		}
+	}
+}
+
 // Switch verifies the candidate upstream is ready, atomically routes new traffic
-// to it, and asynchronously drains existing connections on the previous upstream.
+// to it, cancels any in-flight drain on it, and asynchronously drains existing
+// connections on the previous upstream.
 func (r *Relay) Switch(ctx context.Context, targetName string) error {
 	r.switchMu.Lock()
 	defer r.switchMu.Unlock()
@@ -322,31 +496,56 @@ func (r *Relay) Switch(ctx context.Context, targetName string) error {
 		return nil
 	}
 
-	if err := r.ProbeUpstream(ctx, next); err != nil {
+	probePath := next.ReadyPath
+	if r.cfg.AutoFailover && r.cfg.LeaderProbePath != "" {
+		probePath = r.cfg.LeaderProbePath
+	}
+	if err := r.probeUpstreamPath(ctx, next, probePath); err != nil {
 		return fmt.Errorf("wsrelay: switchover rejected: %w", err)
 	}
 
+	// Cancel any stale drain goroutine for next before routing new traffic to it.
+	next.cancelDrain()
 	r.active.Store(next)
+	r.upstreamHealthy.Store(true)
 	r.cfg.Logger.Info("switched active upstream", "from", prev.Name, "to", next.Name)
 
 	if prev != nil {
-		go r.drainUpstream(prev, r.cfg.DrainTimeout)
+		dCtx, gen := prev.startDrain(r.drainCtx)
+		go r.drainUpstream(dCtx, prev, gen, r.cfg.DrainTimeout)
 	}
 	return nil
 }
 
-func (r *Relay) drainUpstream(up *Upstream, timeout time.Duration) {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+func (r *Relay) drainUpstream(ctx context.Context, up *Upstream, gen uint64, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
 		if up.activeTotal() == 0 {
 			r.cfg.Logger.Info("upstream drained cleanly", "upstream", up.Name)
 			return
 		}
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			r.cfg.Logger.Info("upstream drain canceled because slot became active again or relay stopped", "upstream", up.Name)
+			return
+		case <-timer.C:
+			r.switchMu.Lock()
+			if ctx.Err() != nil || !up.isDrainCurrent(gen) || r.active.Load() == up {
+				r.switchMu.Unlock()
+				return
+			}
+			closed := up.closeAllWS()
+			r.switchMu.Unlock()
+			r.cfg.Logger.Warn("upstream drain timeout reached; closed remaining websocket sessions",
+				"upstream", up.Name, "closed_ws", closed)
+			return
+		case <-ticker.C:
+		}
 	}
-	closed := up.closeAllWS()
-	r.cfg.Logger.Warn("upstream drain timeout reached; closed remaining websocket sessions",
-		"upstream", up.Name, "closed_ws", closed)
 }
 
 func (r *Relay) tryEnterRequest() (*Upstream, bool) {
@@ -478,8 +677,16 @@ func (r *Relay) AdminHandler() http.Handler {
 	return mux
 }
 
-// BeginDrain marks the relay not-ready so load balancers stop routing new traffic.
+// MarkNotReady flips /readyz to 503 immediately so Kubernetes stops sending new
+// Service endpoints traffic while the relay continues proxying in-flight and
+// propagating requests cleanly during shutdown-delay.
+func (r *Relay) MarkNotReady() {
+	r.notReady.Store(true)
+}
+
+// BeginDrain marks the relay not-ready and stops accepting new proxied requests.
 func (r *Relay) BeginDrain() {
+	r.notReady.Store(true)
 	r.stateMu.Lock()
 	r.draining = true
 	if r.inflight == 0 && !r.drainedClosed {
@@ -639,8 +846,8 @@ func (r *Relay) handleWebSocket(w http.ResponseWriter, req *http.Request, up *Up
 			_, _ = io.CopyN(backendConn, clientBuf, int64(n))
 		}
 		_, _ = io.Copy(backendConn, clientConn)
-		if tcp, ok := backendConn.(*net.TCPConn); ok {
-			_ = tcp.CloseWrite()
+		if cw, ok := backendConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
 		}
 	}()
 
@@ -650,8 +857,8 @@ func (r *Relay) handleWebSocket(w http.ResponseWriter, req *http.Request, up *Up
 			_, _ = io.CopyN(clientConn, backendReader, int64(n))
 		}
 		_, _ = io.Copy(clientConn, backendConn)
-		if tcp, ok := clientConn.(*net.TCPConn); ok {
-			_ = tcp.CloseWrite()
+		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
 		}
 	}()
 

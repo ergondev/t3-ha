@@ -21,11 +21,16 @@ func main() {
 		probeAddr       = flag.String("probe-addr", envOrDefault("WS_RELAY_PROBE_ADDR", ":8081"), "Kubelet probe-only listen address (/healthz and /readyz)")
 		adminAddr       = flag.String("admin-addr", envOrDefault("WS_RELAY_ADMIN_ADDR", "127.0.0.1:8082"), "Admin listen address (/status and /switch); loopback by default")
 		adminToken      = flag.String("admin-token", envOrDefault("WS_RELAY_ADMIN_TOKEN", ""), "Bearer token required for admin endpoints (mandatory when admin-addr is non-loopback)")
-		blueURL         = flag.String("blue-url", envOrDefault("WS_RELAY_BLUE_URL", ""), "Blue upstream base URL")
-		greenURL        = flag.String("green-url", envOrDefault("WS_RELAY_GREEN_URL", ""), "Green upstream base URL")
-		initialActive   = flag.String("active", envOrDefault("WS_RELAY_ACTIVE", "blue"), "Initial active upstream (blue or green)")
-		readyPath       = flag.String("ready-path", envOrDefault("WS_RELAY_READY_PATH", "/readyz"), "Upstream readiness probe path")
-		probeTimeout    = flag.Duration("probe-timeout", 3*time.Second, "Upstream readiness probe timeout")
+		blueURL          = flag.String("blue-url", envOrDefault("WS_RELAY_BLUE_URL", ""), "Blue upstream base URL")
+		greenURL         = flag.String("green-url", envOrDefault("WS_RELAY_GREEN_URL", ""), "Green upstream base URL")
+		blueProbeURL     = flag.String("blue-probe-url", envOrDefault("WS_RELAY_BLUE_PROBE_URL", ""), "Optional separate probe base URL for blue upstream (defaults to blue-url)")
+		greenProbeURL    = flag.String("green-probe-url", envOrDefault("WS_RELAY_GREEN_PROBE_URL", ""), "Optional separate probe base URL for green upstream (defaults to green-url)")
+		initialActive    = flag.String("active", envOrDefault("WS_RELAY_ACTIVE", "blue"), "Initial active upstream (blue or green)")
+		readyPath        = flag.String("ready-path", envOrDefault("WS_RELAY_READY_PATH", "/readyz"), "Upstream readiness probe path")
+		autoFailover     = flag.Bool("auto-failover", envOrDefault("WS_RELAY_AUTO_FAILOVER", "false") == "true", "Automatically follow whichever upstream reports 200 on leader-probe-path")
+		leaderProbePath  = flag.String("leader-probe-path", envOrDefault("WS_RELAY_LEADER_PROBE_PATH", "/leaderz"), "Upstream leader probe path used when --auto-failover is enabled")
+		failoverInterval = flag.Duration("failover-interval", 1*time.Second, "Leader probe interval when --auto-failover is enabled")
+		probeTimeout     = flag.Duration("probe-timeout", 3*time.Second, "Upstream readiness probe timeout")
 		drainTimeout    = flag.Duration("drain-timeout", 15*time.Second, "Graceful drain timeout for old upstream sessions")
 		shutdownDelay   = flag.Duration("shutdown-delay", 2*time.Second, "Delay after marking /readyz 503 for endpoint propagation before closing listeners")
 		shutdownTimeout = flag.Duration("shutdown-timeout", 18*time.Second, "Total graceful shutdown budget after shutdown-delay (fits inside 30s pod grace)")
@@ -40,22 +45,33 @@ func main() {
 	}
 
 	upstreams := make(map[string]string)
+	probeURLs := make(map[string]string)
 	if *blueURL != "" {
 		upstreams["blue"] = *blueURL
+		if *blueProbeURL != "" {
+			probeURLs["blue"] = *blueProbeURL
+		}
 	}
 	if *greenURL != "" {
 		upstreams["green"] = *greenURL
+		if *greenProbeURL != "" {
+			probeURLs["green"] = *greenProbeURL
+		}
 	}
 
 	relay, err := wsrelay.New(wsrelay.Config{
-		Upstreams:       upstreams,
-		InitialActive:   *initialActive,
-		ReadyPath:       *readyPath,
-		AdminToken:      *adminToken,
-		ProbeTimeout:    *probeTimeout,
-		DrainTimeout:    *drainTimeout,
-		ShutdownTimeout: *shutdownTimeout,
-		Logger:          logger,
+		Upstreams:        upstreams,
+		ProbeURLs:        probeURLs,
+		InitialActive:    *initialActive,
+		ReadyPath:        *readyPath,
+		AutoFailover:     *autoFailover,
+		LeaderProbePath:  *leaderProbePath,
+		FailoverInterval: *failoverInterval,
+		AdminToken:       *adminToken,
+		ProbeTimeout:     *probeTimeout,
+		DrainTimeout:     *drainTimeout,
+		ShutdownTimeout:  *shutdownTimeout,
+		Logger:           logger,
 	})
 	if err != nil {
 		logger.Error("invalid ws-relay configuration", "err", err)
@@ -101,6 +117,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
+	failoverCtx, stopFailover := context.WithCancel(ctx)
+	defer stopFailover()
+	if *autoFailover {
+		logger.Info("auto-failover enabled", "leader_probe_path", *leaderProbePath, "interval", *failoverInterval)
+		go relay.RunAutoFailover(failoverCtx)
+	}
+
 	select {
 	case <-ctx.Done():
 		logger.Info("draining ws-relay on shutdown signal")
@@ -109,12 +132,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Flip /readyz to 503 immediately, allow brief endpoint propagation delay,
-	// then stop accepting new connections and drain active sessions within one bounded budget.
-	relay.BeginDrain()
+	stopFailover()
+
+	// Flip /readyz to 503 immediately while continuing to proxy traffic cleanly
+	// during shutdown-delay so Kubernetes endpoints propagate without returning 503s.
+	relay.MarkNotReady()
 	if *shutdownDelay > 0 {
 		time.Sleep(*shutdownDelay)
 	}
+	relay.BeginDrain()
 
 	deadline := time.Now().Add(*shutdownTimeout)
 	shutdownCtx, cancel := context.WithDeadline(context.Background(), deadline)
