@@ -6,6 +6,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -41,6 +43,43 @@ func TestClientDoJSONSuccessAndAuth(t *testing.T) {
 	}
 	if out["ok"] != "true" {
 		t.Errorf("response = %v", out)
+	}
+}
+
+func TestClientReloadsRotatedBearerTokenFile(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("token-v1\n"), 0o600); err != nil {
+		t.Fatalf("write token v1: %v", err)
+	}
+
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	c, err := New(Config{BaseURL: srv.URL, BearerTokenFile: tokenPath})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	if err := c.DoJSON(context.Background(), http.MethodGet, "/test", nil, nil); err != nil {
+		t.Fatalf("DoJSON v1: %v", err)
+	}
+	if gotAuth != "Bearer token-v1" {
+		t.Fatalf("first Authorization = %q, want Bearer token-v1", gotAuth)
+	}
+
+	// Simulate Kubernetes projected ServiceAccount token rotation.
+	if err := os.WriteFile(tokenPath, []byte("token-v2\n"), 0o600); err != nil {
+		t.Fatalf("write token v2: %v", err)
+	}
+	if err := c.DoJSON(context.Background(), http.MethodGet, "/test", nil, nil); err != nil {
+		t.Fatalf("DoJSON v2: %v", err)
+	}
+	if gotAuth != "Bearer token-v2" {
+		t.Fatalf("rotated Authorization = %q, want Bearer token-v2", gotAuth)
 	}
 }
 

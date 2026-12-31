@@ -2,12 +2,16 @@ package supervisor
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"sync"
 	"sync/atomic"
@@ -31,22 +35,31 @@ const (
 // ErrLeaseLost is returned when the supervisor loses leadership and fences its child.
 var ErrLeaseLost = errors.New("supervisor: lease lost, child fenced")
 
+// errLeadershipLost marks a non-retryable loss of leadership (e.g. another holder took the Lease).
+var errLeadershipLost = errors.New("leadership lost")
+
 // Config configures a Supervisor instance.
 type Config struct {
-	Namespace       string
-	LeaseName       string
-	HolderIdentity  string
-	LeaseDuration   time.Duration
-	RenewInterval   time.Duration
-	RetryPeriod     time.Duration
-	StopGracePeriod time.Duration
-	ProbeAddr       string
-	Command         []string
-	Logger          *slog.Logger
-	Now             func() time.Time
+	Namespace            string
+	LeaseName            string
+	HolderIdentity       string
+	LeaseDuration        time.Duration
+	RenewDeadline        time.Duration
+	RenewInterval        time.Duration
+	RetryPeriod          time.Duration
+	StopGracePeriod      time.Duration
+	ProbeAddr            string
+	AppReadyURL          string
+	AppReadyPollInterval time.Duration
+	AppReadyTimeout      time.Duration
+	Command              []string
+	Stdout               io.Writer
+	Stderr               io.Writer
+	Logger               *slog.Logger
+	Now                  func() time.Time
 }
 
-// Validate applies defaults and checks required fields.
+// Validate applies safe defaults and enforces fail-closed fencing timing invariants.
 func (c *Config) Validate() error {
 	if c.Namespace == "" {
 		return errors.New("supervisor: Namespace is required")
@@ -63,8 +76,20 @@ func (c *Config) Validate() error {
 	if c.LeaseDuration <= 0 {
 		c.LeaseDuration = 15 * time.Second
 	}
+	if c.StopGracePeriod <= 0 {
+		c.StopGracePeriod = c.LeaseDuration / 3
+		if c.StopGracePeriod < 10*time.Millisecond {
+			c.StopGracePeriod = 10 * time.Millisecond
+		}
+	}
+	if c.RenewDeadline <= 0 {
+		c.RenewDeadline = c.LeaseDuration / 2
+		if c.RenewDeadline+c.StopGracePeriod >= c.LeaseDuration {
+			c.RenewDeadline = c.LeaseDuration - c.StopGracePeriod - (c.LeaseDuration / 10)
+		}
+	}
 	if c.RenewInterval <= 0 {
-		c.RenewInterval = c.LeaseDuration / 3
+		c.RenewInterval = c.RenewDeadline / 3
 		if c.RenewInterval < 10*time.Millisecond {
 			c.RenewInterval = 10 * time.Millisecond
 		}
@@ -72,11 +97,30 @@ func (c *Config) Validate() error {
 	if c.RetryPeriod <= 0 {
 		c.RetryPeriod = 2 * time.Second
 	}
-	if c.StopGracePeriod <= 0 {
-		c.StopGracePeriod = 10 * time.Second
+	if c.RenewDeadline <= 0 {
+		return errors.New("supervisor: RenewDeadline must be > 0")
+	}
+	if c.RenewInterval <= 0 || c.RenewInterval >= c.RenewDeadline {
+		return fmt.Errorf("supervisor: RenewInterval (%v) must be > 0 and < RenewDeadline (%v)", c.RenewInterval, c.RenewDeadline)
+	}
+	if c.RenewDeadline+c.StopGracePeriod >= c.LeaseDuration {
+		return fmt.Errorf("supervisor: RenewDeadline (%v) + StopGracePeriod (%v) must be strictly less than LeaseDuration (%v)",
+			c.RenewDeadline, c.StopGracePeriod, c.LeaseDuration)
 	}
 	if c.ProbeAddr == "" {
 		c.ProbeAddr = ":8081"
+	}
+	if c.AppReadyPollInterval <= 0 {
+		c.AppReadyPollInterval = 250 * time.Millisecond
+	}
+	if c.AppReadyTimeout <= 0 {
+		c.AppReadyTimeout = 2 * time.Second
+	}
+	if c.Stdout == nil {
+		c.Stdout = os.Stdout
+	}
+	if c.Stderr == nil {
+		c.Stderr = os.Stderr
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
@@ -87,20 +131,32 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// Supervisor guards a single-writer child process behind a Kubernetes Lease.
-type Supervisor struct {
-	cfg   Config
-	lease LeaseClient
-
-	ready atomic.Bool
-
-	mu       sync.RWMutex
-	state    State
-	observed *Lease
-	probeURL string
+type observedRecord struct {
+	holder      string
+	renewTime   string
+	transitions int32
 }
 
-// New creates a Supervisor. Call Run to start probes, acquire the Lease, and supervise the child.
+// Supervisor guards a single-writer child process behind a Kubernetes Lease.
+type Supervisor struct {
+	cfg            Config
+	lease          LeaseClient
+	holderIdentity string
+
+	leading  atomic.Bool
+	appReady atomic.Bool
+
+	mu          sync.RWMutex
+	state       State
+	observed    *Lease
+	probeURL    string
+	hasObserved bool
+	obsRecord   observedRecord
+	obsAt       time.Time
+}
+
+// New creates a Supervisor with a per-instance unique holder identity.
+// Call Run to start probes, acquire the Lease, and supervise the child.
 func New(cfg Config, leaseClient LeaseClient) (*Supervisor, error) {
 	if leaseClient == nil {
 		return nil, errors.New("supervisor: LeaseClient is required")
@@ -108,16 +164,35 @@ func New(cfg Config, leaseClient LeaseClient) (*Supervisor, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	suffix, err := randomHex(8)
+	if err != nil {
+		return nil, fmt.Errorf("supervisor: generate unique holder identity: %w", err)
+	}
 	return &Supervisor{
-		cfg:   cfg,
-		lease: leaseClient,
-		state: StateStarting,
+		cfg:            cfg,
+		lease:          leaseClient,
+		holderIdentity: fmt.Sprintf("%s-%s", cfg.HolderIdentity, suffix),
+		state:          StateStarting,
 	}, nil
 }
 
-// Ready reports whether the supervisor currently holds the Lease and serves traffic.
+func randomHex(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// HolderIdentity returns the unique per-instance holder identity used on the Lease.
+func (s *Supervisor) HolderIdentity() string {
+	return s.holderIdentity
+}
+
+// Ready reports whether the supervisor currently holds the Lease and the managed
+// application is ready to serve traffic.
 func (s *Supervisor) Ready() bool {
-	return s.ready.Load()
+	return s.leading.Load() && s.appReady.Load()
 }
 
 // State returns the current supervisor lifecycle state.
@@ -179,7 +254,7 @@ func (s *Supervisor) Handler() http.Handler {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"status": "ready",
 				"state":  s.State(),
-				"holder": s.cfg.HolderIdentity,
+				"holder": s.holderIdentity,
 			})
 			return
 		}
@@ -213,7 +288,8 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		}
 	}()
 	defer func() {
-		s.ready.Store(false)
+		s.leading.Store(false)
+		s.appReady.Store(false)
 		s.setState(StateStopped)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -221,7 +297,8 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}()
 
 	s.setState(StateAcquiring)
-	if err := s.acquireLoop(ctx); err != nil {
+	lastRenewed, err := s.acquireLoop(ctx)
+	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil
 		}
@@ -230,12 +307,14 @@ func (s *Supervisor) Run(ctx context.Context) error {
 
 	// Start the managed child process only after acquiring the Lease.
 	cmd := exec.Command(s.cfg.Command[0], s.cfg.Command[1:]...)
+	cmd.Stdout = s.cfg.Stdout
+	cmd.Stderr = s.cfg.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		s.releaseLease()
 		return fmt.Errorf("supervisor: start child: %w", err)
 	}
-	s.cfg.Logger.Info("started managed child", "pid", cmd.Process.Pid, "holder", s.cfg.HolderIdentity)
+	s.cfg.Logger.Info("started managed child", "pid", cmd.Process.Pid, "holder", s.holderIdentity)
 
 	childDone := make(chan error, 1)
 	go func() {
@@ -243,73 +322,224 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	}()
 
 	s.setState(StateLeading)
-	s.ready.Store(true)
+	s.leading.Store(true)
 
-	ticker := time.NewTicker(s.cfg.RenewInterval)
-	defer ticker.Stop()
+	probeCtx, cancelProbe := context.WithCancel(ctx)
+	defer cancelProbe()
+	if s.cfg.AppReadyURL == "" {
+		s.appReady.Store(true)
+	} else {
+		go s.probeAppReadiness(probeCtx)
+	}
+
+	cleanDrain := func() error {
+		s.cfg.Logger.Info("draining supervisor on shutdown signal")
+		cancelProbe()
+		s.leading.Store(false)
+		s.appReady.Store(false)
+		s.setState(StateDraining)
+		s.terminateChild(cmd, childDone, s.cfg.StopGracePeriod)
+		s.releaseLease()
+		return nil
+	}
+
+	fenceChild := func(reason error) error {
+		s.cfg.Logger.Error("lease renewal failed; fencing child process", "err", reason)
+		cancelProbe()
+		s.leading.Store(false)
+		s.appReady.Store(false)
+		s.setState(StateDraining)
+		// Bound grace period so SIGKILL always completes strictly before Lease expiry.
+		grace := s.cfg.StopGracePeriod
+		remaining := lastRenewed.Add(s.cfg.LeaseDuration).Sub(s.cfg.Now())
+		if remaining <= 0 {
+			grace = 0
+		} else if grace > remaining {
+			grace = remaining
+		}
+		s.terminateChild(cmd, childDone, grace)
+		return fmt.Errorf("%w: %v", ErrLeaseLost, reason)
+	}
 
 	for {
+		fenceDeadline := lastRenewed.Add(s.cfg.RenewDeadline)
+		now := s.cfg.Now()
+		if !now.Before(fenceDeadline) {
+			return fenceChild(errors.New("renew deadline exceeded"))
+		}
+
+		waitDur := s.cfg.RenewInterval
+		if rem := fenceDeadline.Sub(now); rem < waitDur {
+			waitDur = rem
+		}
+		timer := time.NewTimer(waitDur)
 		select {
 		case <-ctx.Done():
-			// Zero-downtime SIGTERM drain: flip /readyz immediately, wait for child
-			// graceful shutdown, then release the Lease cleanly.
-			s.cfg.Logger.Info("draining supervisor on shutdown signal")
-			s.ready.Store(false)
-			s.setState(StateDraining)
-			s.terminateChild(cmd, childDone)
-			s.releaseLease()
-			return nil
+			timer.Stop()
+			return cleanDrain()
 
 		case err := <-childDone:
-			s.ready.Store(false)
+			timer.Stop()
+			cancelProbe()
+			s.leading.Store(false)
+			s.appReady.Store(false)
 			s.setState(StateDraining)
+			s.killProcessGroup(cmd.Process.Pid)
 			s.releaseLease()
 			if err != nil {
 				return fmt.Errorf("supervisor: child exited unexpectedly: %w", err)
 			}
 			return errors.New("supervisor: child exited unexpectedly with status 0")
 
-		case <-ticker.C:
-			if err := s.renew(ctx); err != nil {
-				// Fail-closed fencing: immediately withdraw readiness and terminate
-				// the writer process so two writers can never run concurrently.
-				s.cfg.Logger.Error("lease renewal failed; fencing child process", "err", err)
-				s.ready.Store(false)
+		case <-timer.C:
+			newLastRenewed, exited, childErr, err := s.renewUntilDeadline(ctx, fenceDeadline, childDone)
+			if exited {
+				cancelProbe()
+				s.leading.Store(false)
+				s.appReady.Store(false)
 				s.setState(StateDraining)
-				s.terminateChild(cmd, childDone)
-				return fmt.Errorf("%w: %v", ErrLeaseLost, err)
+				s.killProcessGroup(cmd.Process.Pid)
+				s.releaseLease()
+				if childErr != nil {
+					return fmt.Errorf("supervisor: child exited unexpectedly: %w", childErr)
+				}
+				return errors.New("supervisor: child exited unexpectedly with status 0")
 			}
+			if ctx.Err() != nil {
+				return cleanDrain()
+			}
+			if err != nil {
+				return fenceChild(err)
+			}
+			lastRenewed = newLastRenewed
 		}
 	}
 }
 
-func (s *Supervisor) acquireLoop(ctx context.Context) error {
+func (s *Supervisor) probeAppReadiness(ctx context.Context) {
+	hc := &http.Client{Timeout: s.cfg.AppReadyTimeout}
+	check := func() bool {
+		reqCtx, cancel := context.WithTimeout(ctx, s.cfg.AppReadyTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, s.cfg.AppReadyURL, nil)
+		if err != nil {
+			return false
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			return false
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode >= 200 && resp.StatusCode < 300
+	}
+
+	s.appReady.Store(check())
+	ticker := time.NewTicker(s.cfg.AppReadyPollInterval)
+	defer ticker.Stop()
 	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.appReady.Store(check())
+		}
+	}
+}
+
+// renewUntilDeadline retries transient renewal errors (409, 5xx, timeouts, network)
+// until fenceDeadline is reached, ctx is canceled, leadership is lost, or the child exits.
+func (s *Supervisor) renewUntilDeadline(ctx context.Context, fenceDeadline time.Time, childDone <-chan error) (time.Time, bool, error, error) {
+	retryBackoff := s.cfg.RetryPeriod
+	if half := s.cfg.RenewInterval / 2; half > 0 && half < retryBackoff {
+		retryBackoff = half
+	}
+	if retryBackoff < 20*time.Millisecond {
+		retryBackoff = 20 * time.Millisecond
+	}
+
+	var lastErr error
+	for {
+		if ctx.Err() != nil {
+			return time.Time{}, false, nil, ctx.Err()
+		}
+		now := s.cfg.Now()
+		remaining := fenceDeadline.Sub(now)
+		if remaining <= 0 {
+			if lastErr == nil {
+				lastErr = errors.New("renew deadline exceeded")
+			}
+			return time.Time{}, false, nil, lastErr
+		}
+
+		attemptTimeout := s.cfg.RenewInterval
+		if remaining < attemptTimeout {
+			attemptTimeout = remaining
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
+		attemptStart := s.cfg.Now()
+		err := s.renew(attemptCtx)
+		cancel()
+
+		if err == nil {
+			return attemptStart, false, nil, nil
+		}
+		if ctx.Err() != nil {
+			return time.Time{}, false, nil, ctx.Err()
+		}
+		if errors.Is(err, errLeadershipLost) {
+			return time.Time{}, false, nil, err
+		}
+
+		lastErr = err
+		s.cfg.Logger.Warn("transient lease renewal error; retrying before deadline",
+			"err", err, "remaining", fenceDeadline.Sub(s.cfg.Now()))
+
+		sleepDur := retryBackoff
+		if rem := fenceDeadline.Sub(s.cfg.Now()); rem <= 0 {
+			return time.Time{}, false, nil, lastErr
+		} else if rem < sleepDur {
+			sleepDur = rem
+		}
+
+		t := time.NewTimer(sleepDur)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return time.Time{}, false, nil, ctx.Err()
+		case childErr := <-childDone:
+			t.Stop()
+			return time.Time{}, true, childErr, nil
+		case <-t.C:
+		}
+	}
+}
+
+func (s *Supervisor) acquireLoop(ctx context.Context) (time.Time, error) {
+	for {
+		attemptStart := s.cfg.Now()
 		acquired, err := s.tryAcquire(ctx)
 		if err != nil {
 			s.cfg.Logger.Warn("lease acquire attempt failed", "err", err)
 		} else if acquired {
-			s.cfg.Logger.Info("acquired lease", "namespace", s.cfg.Namespace, "lease", s.cfg.LeaseName, "holder", s.cfg.HolderIdentity)
-			return nil
+			s.cfg.Logger.Info("acquired lease", "namespace", s.cfg.Namespace, "lease", s.cfg.LeaseName, "holder", s.holderIdentity)
+			return attemptStart, nil
 		}
 
 		timer := time.NewTimer(s.cfg.RetryPeriod)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			return time.Time{}, ctx.Err()
 		case <-timer.C:
 		}
 	}
 }
 
 func (s *Supervisor) tryAcquire(ctx context.Context) (bool, error) {
-	now := s.cfg.Now().UTC()
-	nowStr := formatMicroTime(now)
-	durSec := int32(s.cfg.LeaseDuration.Seconds())
-	if durSec < 1 {
-		durSec = 1
-	}
+	now := s.cfg.Now()
+	nowStr := formatMicroTime(now.UTC())
+	durSec := leaseDurationSeconds(s.cfg.LeaseDuration)
 
 	existing, err := s.lease.Get(ctx, s.cfg.Namespace, s.cfg.LeaseName)
 	if err != nil {
@@ -322,7 +552,7 @@ func (s *Supervisor) tryAcquire(ctx context.Context) (bool, error) {
 				Namespace: s.cfg.Namespace,
 			},
 			Spec: LeaseSpec{
-				HolderIdentity:       stringPtr(s.cfg.HolderIdentity),
+				HolderIdentity:       stringPtr(s.holderIdentity),
 				LeaseDurationSeconds: int32Ptr(durSec),
 				AcquireTime:          stringPtr(nowStr),
 				RenewTime:            stringPtr(nowStr),
@@ -344,13 +574,14 @@ func (s *Supervisor) tryAcquire(ctx context.Context) (bool, error) {
 		holder = *existing.Spec.HolderIdentity
 	}
 
-	// Already held by us or released (empty holder).
-	if holder == s.cfg.HolderIdentity || holder == "" {
-		return s.takeOverLease(ctx, existing, holder != s.cfg.HolderIdentity, nowStr, durSec)
+	// Already held by this exact instance or explicitly released (empty holder).
+	if holder == s.holderIdentity || holder == "" {
+		return s.takeOverLease(ctx, existing, holder != s.holderIdentity, nowStr, durSec)
 	}
 
-	// Held by another identity: check expiry.
-	if s.isLeaseExpired(existing, now) {
+	// Held by another identity: determine expiry strictly via local monotonic observation
+	// (client-go leader-election algorithm) so remote node clock skew can never cause split-brain.
+	if s.isLeaseExpiredLocally(existing, now) {
 		return s.takeOverLease(ctx, existing, true, nowStr, durSec)
 	}
 
@@ -359,7 +590,7 @@ func (s *Supervisor) tryAcquire(ctx context.Context) (bool, error) {
 
 func (s *Supervisor) takeOverLease(ctx context.Context, existing *Lease, incrementTransitions bool, nowStr string, durSec int32) (bool, error) {
 	updated := *existing
-	updated.Spec.HolderIdentity = stringPtr(s.cfg.HolderIdentity)
+	updated.Spec.HolderIdentity = stringPtr(s.holderIdentity)
 	updated.Spec.LeaseDurationSeconds = int32Ptr(durSec)
 	updated.Spec.AcquireTime = stringPtr(nowStr)
 	updated.Spec.RenewTime = stringPtr(nowStr)
@@ -381,47 +612,69 @@ func (s *Supervisor) takeOverLease(ctx context.Context, existing *Lease, increme
 	return true, nil
 }
 
-func (s *Supervisor) isLeaseExpired(lease *Lease, now time.Time) bool {
+// isLeaseExpiredLocally implements local monotonic observation of Lease transitions.
+// Missing or malformed renewTime fails closed (never treated as expired).
+func (s *Supervisor) isLeaseExpiredLocally(lease *Lease, now time.Time) bool {
 	if lease.Spec.RenewTime == nil || *lease.Spec.RenewTime == "" {
-		return true
+		return false
 	}
-	renewTime, err := parseMicroTime(*lease.Spec.RenewTime)
-	if err != nil {
-		return true
+	if _, err := parseMicroTime(*lease.Spec.RenewTime); err != nil {
+		return false
 	}
+
+	holder := ""
+	if lease.Spec.HolderIdentity != nil {
+		holder = *lease.Spec.HolderIdentity
+	}
+	var transitions int32
+	if lease.Spec.LeaseTransitions != nil {
+		transitions = *lease.Spec.LeaseTransitions
+	}
+	rec := observedRecord{
+		holder:      holder,
+		renewTime:   *lease.Spec.RenewTime,
+		transitions: transitions,
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasObserved || s.obsRecord != rec {
+		s.hasObserved = true
+		s.obsRecord = rec
+		s.obsAt = now
+		return false
+	}
+
 	dur := s.cfg.LeaseDuration
 	if lease.Spec.LeaseDurationSeconds != nil && *lease.Spec.LeaseDurationSeconds > 0 {
 		dur = time.Duration(*lease.Spec.LeaseDurationSeconds) * time.Second
 	}
-	return now.After(renewTime.Add(dur))
+	return now.Sub(s.obsAt) > dur
 }
 
 func (s *Supervisor) renew(ctx context.Context) error {
-	renewCtx, cancel := context.WithTimeout(ctx, s.cfg.RenewInterval)
-	defer cancel()
-
-	current, err := s.lease.Get(renewCtx, s.cfg.Namespace, s.cfg.LeaseName)
+	current, err := s.lease.Get(ctx, s.cfg.Namespace, s.cfg.LeaseName)
 	if err != nil {
+		if errors.Is(err, k8sclient.ErrNotFound) {
+			return fmt.Errorf("%w: lease deleted", errLeadershipLost)
+		}
 		return fmt.Errorf("get lease: %w", err)
 	}
 	holder := ""
 	if current.Spec.HolderIdentity != nil {
 		holder = *current.Spec.HolderIdentity
 	}
-	if holder != s.cfg.HolderIdentity {
-		return fmt.Errorf("lease held by %q, expected %q", holder, s.cfg.HolderIdentity)
+	if holder != s.holderIdentity {
+		return fmt.Errorf("%w: lease held by %q, expected %q", errLeadershipLost, holder, s.holderIdentity)
 	}
 
 	nowStr := formatMicroTime(s.cfg.Now().UTC())
-	durSec := int32(s.cfg.LeaseDuration.Seconds())
-	if durSec < 1 {
-		durSec = 1
-	}
+	durSec := leaseDurationSeconds(s.cfg.LeaseDuration)
 	updated := *current
 	updated.Spec.RenewTime = stringPtr(nowStr)
 	updated.Spec.LeaseDurationSeconds = int32Ptr(durSec)
 
-	res, err := s.lease.Update(renewCtx, &updated)
+	res, err := s.lease.Update(ctx, &updated)
 	if err != nil {
 		return fmt.Errorf("update lease: %w", err)
 	}
@@ -442,7 +695,7 @@ func (s *Supervisor) releaseLease() {
 		s.cfg.Logger.Warn("failed to fetch lease for release", "err", err)
 		return
 	}
-	if current.Spec.HolderIdentity == nil || *current.Spec.HolderIdentity != s.cfg.HolderIdentity {
+	if current.Spec.HolderIdentity == nil || *current.Spec.HolderIdentity != s.holderIdentity {
 		return
 	}
 	updated := *current
@@ -456,23 +709,57 @@ func (s *Supervisor) releaseLease() {
 	s.cfg.Logger.Info("released lease cleanly", "namespace", s.cfg.Namespace, "lease", s.cfg.LeaseName)
 }
 
-func (s *Supervisor) terminateChild(cmd *exec.Cmd, childDone <-chan error) {
+func (s *Supervisor) terminateChild(cmd *exec.Cmd, childDone <-chan error, grace time.Duration) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
 	pgid := cmd.Process.Pid
 	_ = syscall.Kill(-pgid, syscall.SIGTERM)
 
-	timer := time.NewTimer(s.cfg.StopGracePeriod)
+	if grace <= 0 {
+		s.cfg.Logger.Warn("zero grace period remaining; sending SIGKILL immediately", "pgid", pgid)
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		<-childDone
+		s.killProcessGroup(pgid)
+		return
+	}
+
+	timer := time.NewTimer(grace)
 	defer timer.Stop()
 
 	select {
 	case <-childDone:
 		s.cfg.Logger.Info("managed child exited gracefully", "pid", pgid)
-		return
 	case <-timer.C:
-		s.cfg.Logger.Warn("managed child did not exit in grace period; sending SIGKILL", "pid", pgid)
+		s.cfg.Logger.Warn("managed child did not exit in grace period; sending SIGKILL", "pgid", pgid)
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		<-childDone
 	}
+	// Always SIGKILL the entire process group and verify no descendants remain
+	// before releasing the Lease.
+	s.killProcessGroup(pgid)
+}
+
+func (s *Supervisor) killProcessGroup(pgid int) {
+	if pgid <= 0 {
+		return
+	}
+	_ = syscall.Kill(-pgid, syscall.SIGKILL)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		err := syscall.Kill(-pgid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func leaseDurationSeconds(d time.Duration) int32 {
+	sec := int32(d / time.Second)
+	if sec < 1 {
+		return 1
+	}
+	return sec
 }

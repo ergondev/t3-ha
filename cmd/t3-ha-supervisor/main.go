@@ -18,12 +18,14 @@ func main() {
 	var (
 		namespace     = flag.String("namespace", envOrDefault("T3_HA_NAMESPACE", ""), "Kubernetes namespace for the Lease")
 		leaseName     = flag.String("lease-name", envOrDefault("T3_HA_LEASE_NAME", "t3-ha-writer"), "Kubernetes Lease name")
-		holderID      = flag.String("holder-id", envOrDefault("POD_NAME", ""), "Unique identity for this supervisor instance")
+		holderID      = flag.String("holder-id", envOrDefault("POD_NAME", ""), "Base identity for this supervisor instance (a per-process unique suffix is always appended)")
 		leaseDuration = flag.Duration("lease-duration", 15*time.Second, "Lease duration")
-		renewInterval = flag.Duration("renew-interval", 5*time.Second, "Lease renewal interval")
+		renewDeadline = flag.Duration("renew-deadline", 8*time.Second, "Hard deadline to renew Lease before fencing (renew-deadline + stop-grace must be < lease-duration)")
+		renewInterval = flag.Duration("renew-interval", 2*time.Second, "Lease renewal interval")
 		retryPeriod   = flag.Duration("retry-period", 2*time.Second, "Lease acquire retry period")
-		stopGrace     = flag.Duration("stop-grace", 10*time.Second, "Grace period between SIGTERM and SIGKILL on child stop")
+		stopGrace     = flag.Duration("stop-grace", 5*time.Second, "Grace period between SIGTERM and SIGKILL on child stop")
 		probeAddr     = flag.String("probe-addr", envOrDefault("T3_HA_PROBE_ADDR", ":8081"), "HTTP listen address for /healthz and /readyz")
+		appReadyURL   = flag.String("app-ready-url", envOrDefault("T3_HA_APP_READY_URL", ""), "Optional HTTP readiness URL on the managed child process")
 	)
 	flag.Parse()
 
@@ -44,6 +46,9 @@ func main() {
 		}
 		*holderID = host
 	}
+	if podUID := os.Getenv("POD_UID"); podUID != "" {
+		*holderID = *holderID + "-" + podUID
+	}
 
 	cmd := flag.Args()
 	if len(cmd) == 0 {
@@ -62,10 +67,12 @@ func main() {
 		LeaseName:       *leaseName,
 		HolderIdentity:  *holderID,
 		LeaseDuration:   *leaseDuration,
+		RenewDeadline:   *renewDeadline,
 		RenewInterval:   *renewInterval,
 		RetryPeriod:     *retryPeriod,
 		StopGracePeriod: *stopGrace,
 		ProbeAddr:       *probeAddr,
+		AppReadyURL:     *appReadyURL,
 		Command:         cmd,
 		Logger:          logger,
 	}, supervisor.NewK8sLeaseClient(kc))

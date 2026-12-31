@@ -1,14 +1,20 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -102,6 +108,28 @@ func (f *fakeLeaseClient) Delete(_ context.Context, namespace, name string) erro
 	return nil
 }
 
+// cutLeaseClient simulates an API server partition where Get/Update hang until ctx expires.
+type cutLeaseClient struct {
+	LeaseClient
+	cut atomic.Bool
+}
+
+func (c *cutLeaseClient) Get(ctx context.Context, ns, name string) (*Lease, error) {
+	if c.cut.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.LeaseClient.Get(ctx, ns, name)
+}
+
+func (c *cutLeaseClient) Update(ctx context.Context, lease *Lease) (*Lease, error) {
+	if c.cut.Load() {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.LeaseClient.Update(ctx, lease)
+}
+
 func waitForReady(t *testing.T, addr string, want int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -118,6 +146,61 @@ func waitForReady(t *testing.T, addr string, want int, timeout time.Duration) {
 	t.Fatalf("timed out waiting for /readyz status %d on %s", want, addr)
 }
 
+func pidAliveFromFile(path string) bool {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		return false
+	}
+	return syscall.Kill(pid, 0) == nil
+}
+
+func waitUntil(timeout time.Duration, fn func() bool) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+func TestConfigValidateRejectsUnsafeFencingTimings(t *testing.T) {
+	tests := []struct {
+		name  string
+		lease time.Duration
+		dead  time.Duration
+		renew time.Duration
+		grace time.Duration
+	}{
+		{"deadline+grace equals lease", 15 * time.Second, 10 * time.Second, 2 * time.Second, 5 * time.Second},
+		{"deadline+grace exceeds lease", 15 * time.Second, 10 * time.Second, 2 * time.Second, 6 * time.Second},
+		{"renew equals deadline", 15 * time.Second, 8 * time.Second, 8 * time.Second, 5 * time.Second},
+		{"renew exceeds deadline", 15 * time.Second, 5 * time.Second, 6 * time.Second, 5 * time.Second},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				Namespace:       "default",
+				LeaseName:       "l",
+				HolderIdentity:  "pod-0",
+				LeaseDuration:   tc.lease,
+				RenewDeadline:   tc.dead,
+				RenewInterval:   tc.renew,
+				StopGracePeriod: tc.grace,
+				Command:         []string{"true"},
+			}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected Validate() error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
 func TestSupervisorGracefulSIGTERMDrain(t *testing.T) {
 	fake := newFakeLeaseClient()
 	sup, err := New(Config{
@@ -125,11 +208,12 @@ func TestSupervisorGracefulSIGTERMDrain(t *testing.T) {
 		LeaseName:       "t3-writer",
 		HolderIdentity:  "pod-0",
 		LeaseDuration:   5 * time.Second,
+		RenewDeadline:   2 * time.Second,
 		RenewInterval:   50 * time.Millisecond,
 		RetryPeriod:     50 * time.Millisecond,
-		StopGracePeriod: 2 * time.Second,
+		StopGracePeriod: 1 * time.Second,
 		ProbeAddr:       "127.0.0.1:0",
-		Command:         []string{"sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.1; done"},
+		Command:         []string{"sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.05; done"},
 	}, fake)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -141,14 +225,9 @@ func TestSupervisorGracefulSIGTERMDrain(t *testing.T) {
 		done <- sup.Run(ctx)
 	}()
 
-	// Wait for probe server and readiness.
-	deadline := time.Now().Add(2 * time.Second)
-	for sup.ProbeAddr() == "" && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitUntil(2*time.Second, func() bool { return sup.ProbeAddr() != "" })
 	waitForReady(t, sup.ProbeAddr(), http.StatusOK, 2*time.Second)
 
-	// Trigger graceful drain.
 	cancel()
 	select {
 	case err := <-done:
@@ -178,11 +257,12 @@ func TestSupervisorFailClosedFencingOnLeaseLoss(t *testing.T) {
 		LeaseName:       "t3-writer",
 		HolderIdentity:  "pod-0",
 		LeaseDuration:   5 * time.Second,
+		RenewDeadline:   2 * time.Second,
 		RenewInterval:   40 * time.Millisecond,
 		RetryPeriod:     40 * time.Millisecond,
-		StopGracePeriod: 2 * time.Second,
+		StopGracePeriod: 500 * time.Millisecond,
 		ProbeAddr:       "127.0.0.1:0",
-		Command:         []string{"sh", "-c", "trap '' TERM; while true; do sleep 0.1; done"},
+		Command:         []string{"sh", "-c", "trap '' TERM; while true; do sleep 0.05; done"},
 	}, fake)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -195,16 +275,13 @@ func TestSupervisorFailClosedFencingOnLeaseLoss(t *testing.T) {
 		done <- sup.Run(ctx)
 	}()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for sup.ProbeAddr() == "" && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitUntil(2*time.Second, func() bool { return sup.ProbeAddr() != "" })
 	waitForReady(t, sup.ProbeAddr(), http.StatusOK, 2*time.Second)
 
 	// Simulate another node stealing the lease.
 	fake.mu.Lock()
 	l := fake.leases[leaseKey("default", "t3-writer")]
-	l.Spec.HolderIdentity = stringPtr("pod-1")
+	l.Spec.HolderIdentity = stringPtr("pod-1-other")
 	l.Metadata.ResourceVersion = "999"
 	fake.mu.Unlock()
 
@@ -222,14 +299,400 @@ func TestSupervisorFailClosedFencingOnLeaseLoss(t *testing.T) {
 	}
 }
 
+func TestSupervisorAPIPartitionFencesStrictlyBeforeExpiry(t *testing.T) {
+	fake := newFakeLeaseClient()
+	cutA := &cutLeaseClient{LeaseClient: fake}
+	dir := t.TempDir()
+	pidA, pidB := filepath.Join(dir, "a.pid"), filepath.Join(dir, "b.pid")
+	stubborn := "trap '' TERM; while true; do sleep 0.02; done"
+
+	supA, err := New(Config{
+		Namespace:       "default",
+		LeaseName:       "t3-writer",
+		HolderIdentity:  "pod-0",
+		LeaseDuration:   2 * time.Second,
+		RenewDeadline:   700 * time.Millisecond,
+		RenewInterval:   150 * time.Millisecond,
+		RetryPeriod:     50 * time.Millisecond,
+		StopGracePeriod: 500 * time.Millisecond,
+		ProbeAddr:       "127.0.0.1:0",
+		Command:         []string{"sh", "-c", "echo $$ >" + pidA + "; " + stubborn},
+	}, cutA)
+	if err != nil {
+		t.Fatalf("New A: %v", err)
+	}
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+	doneA := make(chan error, 1)
+	go func() { doneA <- supA.Run(ctxA) }()
+
+	if !waitUntil(2*time.Second, func() bool { return supA.Ready() && pidAliveFromFile(pidA) }) {
+		t.Fatal("supervisor A did not become ready")
+	}
+
+	// Partition A from the API server and start standby B.
+	cutA.cut.Store(true)
+	supB, err := New(Config{
+		Namespace:       "default",
+		LeaseName:       "t3-writer",
+		HolderIdentity:  "pod-1",
+		LeaseDuration:   2 * time.Second,
+		RenewDeadline:   700 * time.Millisecond,
+		RenewInterval:   150 * time.Millisecond,
+		RetryPeriod:     50 * time.Millisecond,
+		StopGracePeriod: 200 * time.Millisecond,
+		ProbeAddr:       "127.0.0.1:0",
+		Command:         []string{"sh", "-c", "echo $$ >" + pidB + "; " + stubborn},
+	}, fake)
+	if err != nil {
+		t.Fatalf("New B: %v", err)
+	}
+	ctxB, cancelB := context.WithCancel(context.Background())
+	doneB := make(chan error, 1)
+	go func() { doneB <- supB.Run(ctxB) }()
+	defer func() {
+		cancelB()
+		<-doneB
+	}()
+
+	var overlap bool
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if pidAliveFromFile(pidA) && pidAliveFromFile(pidB) {
+			overlap = true
+			break
+		}
+		if supB.Ready() && !pidAliveFromFile(pidA) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if overlap {
+		t.Fatal("split-brain detected: both writer A and writer B were alive concurrently")
+	}
+	if !supB.Ready() {
+		t.Fatal("expected standby B to acquire lease after A fenced and lease expired")
+	}
+
+	errA := <-doneA
+	if !errors.Is(errA, ErrLeaseLost) {
+		t.Fatalf("expected A to exit with ErrLeaseLost, got %v", errA)
+	}
+}
+
+func TestSupervisorUniqueHolderIdentityPreventsReusedPodSplitBrain(t *testing.T) {
+	fake := newFakeLeaseClient()
+	mk := func() (*Supervisor, context.CancelFunc, chan error) {
+		s, err := New(Config{
+			Namespace:       "default",
+			LeaseName:       "t3-writer",
+			HolderIdentity:  "pod-0", // Same base pod name intentionally!
+			LeaseDuration:   2 * time.Second,
+			RenewDeadline:   800 * time.Millisecond,
+			RenewInterval:   150 * time.Millisecond,
+			RetryPeriod:     50 * time.Millisecond,
+			StopGracePeriod: 200 * time.Millisecond,
+			ProbeAddr:       "127.0.0.1:0",
+			Command:         []string{"sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.05; done"},
+		}, fake)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- s.Run(ctx) }()
+		return s, cancel, done
+	}
+
+	a, ca, da := mk()
+	defer func() { ca(); <-da }()
+	if !waitUntil(2*time.Second, a.Ready) {
+		t.Fatal("supervisor A did not acquire lease")
+	}
+
+	b, cb, db := mk()
+	defer func() { cb(); <-db }()
+
+	if a.HolderIdentity() == b.HolderIdentity() {
+		t.Fatalf("expected unique holder identities, both got %q", a.HolderIdentity())
+	}
+
+	time.Sleep(500 * time.Millisecond)
+	if !a.Ready() {
+		t.Fatal("expected A to remain leader")
+	}
+	if b.Ready() {
+		t.Fatal("expected B with same base pod name NOT to steal leadership")
+	}
+}
+
+func TestSupervisorClockSkewDoesNotStealLiveLease(t *testing.T) {
+	fake := newFakeLeaseClient()
+	supA, err := New(Config{
+		Namespace:       "default",
+		LeaseName:       "t3-writer",
+		HolderIdentity:  "pod-0",
+		LeaseDuration:   2 * time.Second,
+		RenewDeadline:   800 * time.Millisecond,
+		RenewInterval:   150 * time.Millisecond,
+		RetryPeriod:     50 * time.Millisecond,
+		StopGracePeriod: 200 * time.Millisecond,
+		ProbeAddr:       "127.0.0.1:0",
+		Command:         []string{"sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.05; done"},
+	}, fake)
+	if err != nil {
+		t.Fatalf("New A: %v", err)
+	}
+	ctxA, cancelA := context.WithCancel(context.Background())
+	doneA := make(chan error, 1)
+	go func() { doneA <- supA.Run(ctxA) }()
+	defer func() { cancelA(); <-doneA }()
+
+	if !waitUntil(2*time.Second, supA.Ready) {
+		t.Fatal("supervisor A did not become ready")
+	}
+
+	// Standby B has a +10s wall-clock skew relative to A.
+	supB, err := New(Config{
+		Namespace:       "default",
+		LeaseName:       "t3-writer",
+		HolderIdentity:  "pod-1",
+		LeaseDuration:   2 * time.Second,
+		RenewDeadline:   800 * time.Millisecond,
+		RenewInterval:   150 * time.Millisecond,
+		RetryPeriod:     50 * time.Millisecond,
+		StopGracePeriod: 200 * time.Millisecond,
+		ProbeAddr:       "127.0.0.1:0",
+		Command:         []string{"sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.05; done"},
+		Now:             func() time.Time { return time.Now().Add(10 * time.Second) },
+	}, fake)
+	if err != nil {
+		t.Fatalf("New B: %v", err)
+	}
+	ctxB, cancelB := context.WithCancel(context.Background())
+	doneB := make(chan error, 1)
+	go func() { doneB <- supB.Run(ctxB) }()
+	defer func() { cancelB(); <-doneB }()
+
+	if waitUntil(600*time.Millisecond, func() bool { return supA.Ready() && supB.Ready() }) {
+		t.Fatal("clock-skewed standby B stole a live lease from A")
+	}
+
+	// Also verify missing or malformed renewTime fails closed.
+	now := time.Now()
+	if supB.isLeaseExpiredLocally(&Lease{Spec: LeaseSpec{HolderIdentity: stringPtr("other")}}, now) {
+		t.Fatal("expected missing renewTime to fail closed")
+	}
+	if supB.isLeaseExpiredLocally(&Lease{Spec: LeaseSpec{HolderIdentity: stringPtr("other"), RenewTime: stringPtr("not-a-time")}}, now) {
+		t.Fatal("expected malformed renewTime to fail closed")
+	}
+}
+
+func TestSupervisorKillsGrandchildProcessGroupBeforeLeaseRelease(t *testing.T) {
+	fake := newFakeLeaseClient()
+	grandPIDFile := filepath.Join(t.TempDir(), "grand.pid")
+
+	sup, err := New(Config{
+		Namespace:       "default",
+		LeaseName:       "t3-writer",
+		HolderIdentity:  "pod-0",
+		LeaseDuration:   5 * time.Second,
+		RenewDeadline:   2 * time.Second,
+		RenewInterval:   200 * time.Millisecond,
+		RetryPeriod:     50 * time.Millisecond,
+		StopGracePeriod: 1 * time.Second,
+		ProbeAddr:       "127.0.0.1:0",
+		Command: []string{
+			"sh", "-c",
+			"(trap '' TERM; exec sleep 30) & echo $! >" + grandPIDFile + "; trap 'exit 0' TERM; while true; do sleep 0.05; done",
+		},
+	}, fake)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- sup.Run(ctx) }()
+
+	if !waitUntil(2*time.Second, func() bool { return sup.Ready() && pidAliveFromFile(grandPIDFile) }) {
+		t.Fatal("child and grandchild did not start")
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned error on clean drain: %v", err)
+	}
+
+	if pidAliveFromFile(grandPIDFile) {
+		b, _ := os.ReadFile(grandPIDFile)
+		if pid, _ := strconv.Atoi(strings.TrimSpace(string(b))); pid > 1 {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+		t.Fatal("grandchild process survived after supervisor exited and released Lease")
+	}
+	l, err := fake.Get(context.Background(), "default", "t3-writer")
+	if err != nil {
+		t.Fatalf("Get lease: %v", err)
+	}
+	if l.Spec.HolderIdentity == nil || *l.Spec.HolderIdentity != "" {
+		t.Fatalf("expected lease released cleanly, got %v", l.Spec.HolderIdentity)
+	}
+}
+
+func TestSupervisorTransientRenewRetryAndSigtermDuringRenew(t *testing.T) {
+	t.Run("transient 500 error retried within deadline", func(t *testing.T) {
+		fake := newFakeLeaseClient()
+		var failOnce atomic.Int32
+		failOnce.Store(2)
+		fake.onUpdate = func(_ *Lease) error {
+			if failOnce.Add(-1) >= 0 {
+				return &k8sclient.StatusError{Code: http.StatusInternalServerError, Message: "transient"}
+			}
+			return nil
+		}
+
+		sup, err := New(Config{
+			Namespace:       "default",
+			LeaseName:       "t3-writer",
+			HolderIdentity:  "pod-0",
+			LeaseDuration:   4 * time.Second,
+			RenewDeadline:   2 * time.Second,
+			RenewInterval:   100 * time.Millisecond,
+			RetryPeriod:     40 * time.Millisecond,
+			StopGracePeriod: 500 * time.Millisecond,
+			ProbeAddr:       "127.0.0.1:0",
+			Command:         []string{"sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.05; done"},
+		}, fake)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- sup.Run(ctx) }()
+
+		if !waitUntil(2*time.Second, sup.Ready) {
+			t.Fatal("supervisor did not become ready")
+		}
+		time.Sleep(400 * time.Millisecond)
+		if !sup.Ready() {
+			t.Fatal("expected supervisor to survive transient 500 errors without fencing")
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("Run error on clean drain: %v", err)
+		}
+	})
+
+	t.Run("SIGTERM during blocked renew drains cleanly", func(t *testing.T) {
+		fake := newFakeLeaseClient()
+		cut := &cutLeaseClient{LeaseClient: fake}
+
+		sup, err := New(Config{
+			Namespace:       "default",
+			LeaseName:       "t3-writer",
+			HolderIdentity:  "pod-0",
+			LeaseDuration:   4 * time.Second,
+			RenewDeadline:   2 * time.Second,
+			RenewInterval:   150 * time.Millisecond,
+			RetryPeriod:     50 * time.Millisecond,
+			StopGracePeriod: 500 * time.Millisecond,
+			ProbeAddr:       "127.0.0.1:0",
+			Command:         []string{"sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.05; done"},
+		}, cut)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- sup.Run(ctx) }()
+
+		if !waitUntil(2*time.Second, sup.Ready) {
+			t.Fatal("supervisor did not become ready")
+		}
+		cut.cut.Store(true)
+		time.Sleep(250 * time.Millisecond)
+		cancel()
+		cut.cut.Store(false)
+
+		err = <-done
+		if err != nil {
+			t.Fatalf("expected clean nil exit on SIGTERM mid-renew, got %v", err)
+		}
+		l, _ := fake.Get(context.Background(), "default", "t3-writer")
+		if l.Spec.HolderIdentity == nil || *l.Spec.HolderIdentity != "" {
+			t.Fatalf("expected lease released on SIGTERM mid-renew, got %v", l.Spec.HolderIdentity)
+		}
+	})
+}
+
+func TestSupervisorAppReadinessAndLogForwarding(t *testing.T) {
+	var appReady atomic.Bool
+	appSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if appReady.Load() {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer appSrv.Close()
+
+	var outBuf bytes.Buffer
+	fake := newFakeLeaseClient()
+	sup, err := New(Config{
+		Namespace:            "default",
+		LeaseName:            "t3-writer",
+		HolderIdentity:       "pod-0",
+		LeaseDuration:        5 * time.Second,
+		RenewDeadline:        2 * time.Second,
+		RenewInterval:        200 * time.Millisecond,
+		RetryPeriod:          50 * time.Millisecond,
+		StopGracePeriod:      500 * time.Millisecond,
+		ProbeAddr:            "127.0.0.1:0",
+		AppReadyURL:          appSrv.URL,
+		AppReadyPollInterval: 30 * time.Millisecond,
+		Stdout:               &outBuf,
+		Command:              []string{"sh", "-c", "echo child-started; trap 'exit 0' TERM; while true; do sleep 0.05; done"},
+	}, fake)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- sup.Run(ctx) }()
+
+	if !waitUntil(2*time.Second, func() bool { return sup.State() == StateLeading }) {
+		t.Fatal("supervisor did not reach StateLeading")
+	}
+	if sup.Ready() {
+		t.Fatal("expected supervisor /readyz to stay false while AppReadyURL returns 503")
+	}
+
+	appReady.Store(true)
+	if !waitUntil(2*time.Second, sup.Ready) {
+		t.Fatal("expected supervisor /readyz to flip true once AppReadyURL returns 200")
+	}
+
+	cancel()
+	<-done
+
+	if !strings.Contains(outBuf.String(), "child-started") {
+		t.Fatalf("expected child stdout forwarded, got %q", outBuf.String())
+	}
+}
+
 func TestSupervisorTakeOverExpiredLease(t *testing.T) {
 	fake := newFakeLeaseClient()
 	expired := formatMicroTime(time.Now().Add(-30 * time.Second))
 	_, err := fake.Create(context.Background(), &Lease{
 		Metadata: ObjectMeta{Name: "t3-writer", Namespace: "default"},
 		Spec: LeaseSpec{
-			HolderIdentity:       stringPtr("dead-pod"),
-			LeaseDurationSeconds: int32Ptr(5),
+			HolderIdentity:       stringPtr("dead-pod-1234"),
+			LeaseDurationSeconds: int32Ptr(1),
 			AcquireTime:          stringPtr(expired),
 			RenewTime:            stringPtr(expired),
 			LeaseTransitions:     int32Ptr(2),
@@ -243,12 +706,13 @@ func TestSupervisorTakeOverExpiredLease(t *testing.T) {
 		Namespace:       "default",
 		LeaseName:       "t3-writer",
 		HolderIdentity:  "pod-new",
-		LeaseDuration:   5 * time.Second,
-		RenewInterval:   50 * time.Millisecond,
+		LeaseDuration:   2 * time.Second,
+		RenewDeadline:   800 * time.Millisecond,
+		RenewInterval:   100 * time.Millisecond,
 		RetryPeriod:     50 * time.Millisecond,
-		StopGracePeriod: 1 * time.Second,
+		StopGracePeriod: 300 * time.Millisecond,
 		ProbeAddr:       "127.0.0.1:0",
-		Command:         []string{"sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.1; done"},
+		Command:         []string{"sh", "-c", "trap 'exit 0' TERM; while true; do sleep 0.05; done"},
 	}, fake)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -258,18 +722,15 @@ func TestSupervisorTakeOverExpiredLease(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- sup.Run(ctx) }()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for sup.ProbeAddr() == "" && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	waitForReady(t, sup.ProbeAddr(), http.StatusOK, 2*time.Second)
+	waitUntil(2*time.Second, func() bool { return sup.ProbeAddr() != "" })
+	waitForReady(t, sup.ProbeAddr(), http.StatusOK, 3*time.Second)
 
 	l, err := fake.Get(context.Background(), "default", "t3-writer")
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if l.Spec.HolderIdentity == nil || *l.Spec.HolderIdentity != "pod-new" {
-		t.Errorf("holder = %v, want pod-new", l.Spec.HolderIdentity)
+	if l.Spec.HolderIdentity == nil || *l.Spec.HolderIdentity != sup.HolderIdentity() {
+		t.Errorf("holder = %v, want %q", l.Spec.HolderIdentity, sup.HolderIdentity())
 	}
 	if l.Spec.LeaseTransitions == nil || *l.Spec.LeaseTransitions != 3 {
 		t.Errorf("transitions = %v, want 3", l.Spec.LeaseTransitions)

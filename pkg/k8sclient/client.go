@@ -30,16 +30,18 @@ var (
 
 // Config configures a lightweight Kubernetes REST API client.
 type Config struct {
-	BaseURL     string
-	BearerToken string
-	HTTPClient  *http.Client
+	BaseURL         string
+	BearerToken     string
+	BearerTokenFile string
+	HTTPClient      *http.Client
 }
 
 // Client sends JSON requests to a Kubernetes API server.
 type Client struct {
-	baseURL     string
-	bearerToken string
-	httpClient  *http.Client
+	baseURL         string
+	bearerToken     string
+	bearerTokenFile string
+	httpClient      *http.Client
 }
 
 // StatusError captures a non-2xx Kubernetes API response.
@@ -77,9 +79,10 @@ func New(cfg Config) (*Client, error) {
 		hc = &http.Client{Timeout: defaultTimeout}
 	}
 	return &Client{
-		baseURL:     base,
-		bearerToken: cfg.BearerToken,
-		httpClient:  hc,
+		baseURL:         base,
+		bearerToken:     cfg.BearerToken,
+		bearerTokenFile: cfg.BearerTokenFile,
+		httpClient:      hc,
 	}, nil
 }
 
@@ -94,8 +97,8 @@ func NewInCluster() (*Client, error) {
 }
 
 func newFromServiceAccountDir(baseURL, saDir string) (*Client, error) {
-	tokenBytes, err := os.ReadFile(saDir + "/token")
-	if err != nil {
+	tokenPath := saDir + "/token"
+	if _, err := os.ReadFile(tokenPath); err != nil {
 		return nil, fmt.Errorf("k8sclient: read service account token: %w", err)
 	}
 	caBytes, err := os.ReadFile(saDir + "/ca.crt")
@@ -112,13 +115,24 @@ func newFromServiceAccountDir(baseURL, saDir string) (*Client, error) {
 		RootCAs:    pool,
 	}
 	return New(Config{
-		BaseURL:     baseURL,
-		BearerToken: strings.TrimSpace(string(tokenBytes)),
+		BaseURL:         baseURL,
+		BearerTokenFile: tokenPath,
 		HTTPClient: &http.Client{
 			Timeout:   defaultTimeout,
 			Transport: transport,
 		},
 	})
+}
+
+func (c *Client) resolveBearerToken() (string, error) {
+	if c.bearerTokenFile != "" {
+		data, err := os.ReadFile(c.bearerTokenFile)
+		if err != nil {
+			return "", fmt.Errorf("k8sclient: read bearer token file: %w", err)
+		}
+		return strings.TrimSpace(string(data)), nil
+	}
+	return c.bearerToken, nil
 }
 
 // DoJSON performs an HTTP request against the Kubernetes API server, marshalling
@@ -142,8 +156,12 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, reqBody, respB
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	token, err := c.resolveBearerToken()
+	if err != nil {
+		return err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	resp, err := c.httpClient.Do(req)
