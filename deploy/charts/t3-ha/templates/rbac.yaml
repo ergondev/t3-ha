@@ -1,20 +1,55 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: {{ include "t3-ha.fullname" . }}
+  name: {{ include "t3-ha.fullname" . }}-writer
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "t3-ha.labels" . | nindent 4 }}
+    app.kubernetes.io/component: writer
 rules:
   - apiGroups:
       - coordination.k8s.io
     resources:
       - leases
     verbs:
-      - get
       - create
+  - apiGroups:
+      - coordination.k8s.io
+    resources:
+      - leases
+    resourceNames:
+      - {{ include "t3-ha.leaseName" . | quote }}
+    verbs:
+      - get
       - update
-      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "t3-ha.fullname" . }}-writer
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "t3-ha.labels" . | nindent 4 }}
+    app.kubernetes.io/component: writer
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "t3-ha.writerServiceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "t3-ha.fullname" . }}-writer
+{{- if .Values.snapshot.enabled }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "t3-ha.fullname" . }}-snapshot
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "t3-ha.labels" . | nindent 4 }}
+    app.kubernetes.io/component: snapshot
+rules:
   - apiGroups:
       - snapshot.storage.k8s.io
     resources:
@@ -28,15 +63,17 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ include "t3-ha.fullname" . }}
+  name: {{ include "t3-ha.fullname" . }}-snapshot
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "t3-ha.labels" . | nindent 4 }}
+    app.kubernetes.io/component: snapshot
 subjects:
   - kind: ServiceAccount
-    name: {{ include "t3-ha.serviceAccountName" . }}
+    name: {{ include "t3-ha.snapshotServiceAccountName" . }}
     namespace: {{ .Release.Namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ include "t3-ha.fullname" . }}
+  name: {{ include "t3-ha.fullname" . }}-snapshot
+{{- end }}

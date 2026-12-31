@@ -36,7 +36,4 @@ spec:
     - name: http
       port: {{ .Values.wsRelay.service.port }}
       targetPort: http
-    - name: admin
-      port: {{ .Values.wsRelay.adminPort }}
-      targetPort: admin
 {{- end }}

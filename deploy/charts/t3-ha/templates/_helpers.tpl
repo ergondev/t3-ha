@@ -28,11 +28,27 @@ app.kubernetes.io/name: {{ include "t3-ha.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
-{{- define "t3-ha.serviceAccountName" -}}
-{{- if .Values.serviceAccount.create -}}
-{{- default (include "t3-ha.fullname" .) .Values.serviceAccount.name -}}
+{{- define "t3-ha.writerServiceAccountName" -}}
+{{- if .Values.serviceAccount.writer.create -}}
+{{- default (printf "%s-writer" (include "t3-ha.fullname" .)) .Values.serviceAccount.writer.name -}}
 {{- else -}}
-{{- default "default" .Values.serviceAccount.name -}}
+{{- required "serviceAccount.writer.name must be set when serviceAccount.writer.create is false (never bind RBAC to default)" .Values.serviceAccount.writer.name -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "t3-ha.wsRelayServiceAccountName" -}}
+{{- if .Values.serviceAccount.wsRelay.create -}}
+{{- default (printf "%s-ws-relay" (include "t3-ha.fullname" .)) .Values.serviceAccount.wsRelay.name -}}
+{{- else -}}
+{{- required "serviceAccount.wsRelay.name must be set when serviceAccount.wsRelay.create is false" .Values.serviceAccount.wsRelay.name -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "t3-ha.snapshotServiceAccountName" -}}
+{{- if .Values.serviceAccount.snapshot.create -}}
+{{- default (printf "%s-snapshot" (include "t3-ha.fullname" .)) .Values.serviceAccount.snapshot.name -}}
+{{- else -}}
+{{- required "serviceAccount.snapshot.name must be set when serviceAccount.snapshot.create is false (never bind RBAC to default)" .Values.serviceAccount.snapshot.name -}}
 {{- end -}}
 {{- end -}}
 
@@ -40,6 +56,22 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- default (printf "%s-writer" (include "t3-ha.fullname" .)) .Values.supervisor.leaseName -}}
 {{- end -}}
 
+{{- define "t3-ha.sharedPvcName" -}}
+{{- default (printf "%s-data" (include "t3-ha.fullname" .)) .Values.persistence.existingClaim -}}
+{{- end -}}
+
 {{- define "t3-ha.pvcName" -}}
-{{- default (printf "data-%s-0" (include "t3-ha.fullname" .)) .Values.snapshot.pvcName -}}
+{{- if .Values.snapshot.pvcName -}}
+{{- .Values.snapshot.pvcName -}}
+{{- else if eq .Values.persistence.mode "shared" -}}
+{{- include "t3-ha.sharedPvcName" . -}}
+{{- else -}}
+{{- printf "data-%s-0" (include "t3-ha.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "t3-ha.writerImage" -}}
+{{- $repo := default .Values.image.repository .Values.app.image.repository -}}
+{{- $tag := default .Values.image.tag .Values.app.image.tag -}}
+{{- printf "%s:%s" $repo $tag -}}
 {{- end -}}

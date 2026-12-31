@@ -7,6 +7,7 @@ metadata:
     {{- include "t3-ha.labels" . | nindent 4 }}
 spec:
   serviceName: {{ include "t3-ha.fullname" . }}
+  podManagementPolicy: {{ .Values.statefulset.podManagementPolicy }}
   replicas: {{ .Values.statefulset.replicas }}
   selector:
     matchLabels:
@@ -18,7 +19,8 @@ spec:
         {{- include "t3-ha.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: writer
     spec:
-      serviceAccountName: {{ include "t3-ha.serviceAccountName" . }}
+      serviceAccountName: {{ include "t3-ha.writerServiceAccountName" . }}
+      automountServiceAccountToken: true
       terminationGracePeriodSeconds: {{ .Values.statefulset.terminationGracePeriodSeconds }}
       {{- with .Values.statefulset.podSecurityContext }}
       securityContext:
@@ -26,8 +28,8 @@ spec:
       {{- end }}
       containers:
         - name: t3-ha-supervisor
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: {{ include "t3-ha.writerImage" . | quote }}
+          imagePullPolicy: {{ default .Values.image.pullPolicy .Values.app.image.pullPolicy }}
           {{- with .Values.statefulset.securityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}
@@ -39,10 +41,14 @@ spec:
             - --lease-name={{ include "t3-ha.leaseName" . }}
             - --holder-id=$(POD_NAME)
             - --lease-duration={{ .Values.supervisor.leaseDuration }}
+            - --renew-deadline={{ .Values.supervisor.renewDeadline }}
             - --renew-interval={{ .Values.supervisor.renewInterval }}
             - --retry-period={{ .Values.supervisor.retryPeriod }}
             - --stop-grace={{ .Values.supervisor.stopGracePeriod }}
             - --probe-addr=:{{ .Values.supervisor.probePort }}
+            {{- if .Values.supervisor.appReadyUrl }}
+            - --app-ready-url={{ .Values.supervisor.appReadyUrl }}
+            {{- end }}
             - --
             {{- range .Values.app.command }}
             - {{ . | quote }}
@@ -55,6 +61,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -90,7 +100,13 @@ spec:
             - name: data
               mountPath: {{ .Values.persistence.mountPath }}
           {{- end }}
-  {{- if .Values.persistence.enabled }}
+      {{- if and .Values.persistence.enabled (eq .Values.persistence.mode "shared") }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "t3-ha.sharedPvcName" . }}
+      {{- end }}
+  {{- if and .Values.persistence.enabled (eq .Values.persistence.mode "perReplica") }}
   volumeClaimTemplates:
     - metadata:
         name: data

@@ -1,9 +1,11 @@
 {{- if .Values.wsRelay.enabled -}}
-{{- $defaultUpstream := printf "http://%s:%v" (include "t3-ha.fullname" .) .Values.app.port -}}
+{{- $fullname := include "t3-ha.fullname" . -}}
+{{- $defaultBlue := printf "http://%s-0.%s:%v" $fullname $fullname .Values.app.port -}}
+{{- $defaultGreen := printf "http://%s-1.%s:%v" $fullname $fullname .Values.app.port -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "t3-ha.fullname" . }}-ws-relay
+  name: {{ $fullname }}-ws-relay
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "t3-ha.labels" . | nindent 4 }}
@@ -20,41 +22,60 @@ spec:
         {{- include "t3-ha.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: ws-relay
     spec:
-      serviceAccountName: {{ include "t3-ha.serviceAccountName" . }}
-      terminationGracePeriodSeconds: 30
+      serviceAccountName: {{ include "t3-ha.wsRelayServiceAccountName" . }}
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.wsRelay.terminationGracePeriodSeconds }}
+      {{- with .Values.wsRelay.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: ws-relay
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.wsRelay.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           command:
             - /usr/local/bin/ws-relay
           args:
             - --listen-addr=:{{ .Values.wsRelay.listenPort }}
-            - --admin-addr=:{{ .Values.wsRelay.adminPort }}
-            - --blue-url={{ default $defaultUpstream .Values.wsRelay.blueUrl }}
-            - --green-url={{ default $defaultUpstream .Values.wsRelay.greenUrl }}
+            - --probe-addr=:{{ .Values.wsRelay.probePort }}
+            - --admin-addr={{ .Values.wsRelay.adminBindAddress }}:{{ .Values.wsRelay.adminPort }}
+            - --blue-url={{ default $defaultBlue .Values.wsRelay.blueUrl }}
+            - --green-url={{ default $defaultGreen .Values.wsRelay.greenUrl }}
             - --active={{ .Values.wsRelay.initialActive }}
             - --ready-path={{ .Values.wsRelay.readyPath }}
             - --probe-timeout={{ .Values.wsRelay.probeTimeout }}
             - --drain-timeout={{ .Values.wsRelay.drainTimeout }}
+            - --shutdown-delay={{ .Values.wsRelay.shutdownDelay }}
             - --shutdown-timeout={{ .Values.wsRelay.shutdownTimeout }}
+          {{- if .Values.wsRelay.adminTokenSecret.name }}
+          env:
+            - name: WS_RELAY_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.wsRelay.adminTokenSecret.name | quote }}
+                  key: {{ .Values.wsRelay.adminTokenSecret.key | quote }}
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.wsRelay.listenPort }}
               protocol: TCP
-            - name: admin
-              containerPort: {{ .Values.wsRelay.adminPort }}
+            - name: probe
+              containerPort: {{ .Values.wsRelay.probePort }}
               protocol: TCP
           livenessProbe:
             httpGet:
               path: /healthz
-              port: admin
+              port: probe
             initialDelaySeconds: 5
             periodSeconds: 10
           readinessProbe:
             httpGet:
               path: /readyz
-              port: admin
+              port: probe
             initialDelaySeconds: 2
             periodSeconds: 5
           {{- with .Values.wsRelay.resources }}

@@ -19,12 +19,21 @@ spec:
         {{- include "t3-ha.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: snapshot
     spec:
-      serviceAccountName: {{ include "t3-ha.serviceAccountName" . }}
+      serviceAccountName: {{ include "t3-ha.snapshotServiceAccountName" . }}
+      automountServiceAccountToken: true
       restartPolicy: Never
+      {{- with .Values.snapshot.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: t3-ha-snapshot
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.snapshot.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           command:
             - /usr/local/bin/t3-ha-snapshot
           args:
